@@ -1,0 +1,104 @@
+# VoWiFiGW (vowifigw) Configuration Example
+# Environment variables with prefix VOWIFIGW_ override YAML values (e.g., VOWIFIGW_SERVER_LISTEN=":8443").
+
+# Management console language: "en" (default) or "zh-CN" (Simplified Chinese).
+language: "en"
+
+server:
+  listen: "0.0.0.0:8443"
+  data_dir: "./data"
+  advertise_address: ""          # Empty = auto-detect primary LAN IPv4 (skips docker/vpn interfaces)
+  tls:
+    enabled: true
+    auto_self_signed: true       # Auto-generate self-signed cert in data_dir/certs if cert_file is empty
+    domain: ""
+    cert_file: ""
+    key_file: ""
+  auth:
+    username: "admin"
+    # PBKDF2-HMAC-SHA256 (600k iterations). Leave empty to auto-generate a
+    # random bootstrap password on first start; it is printed once to stderr
+    # and only this hash is persisted. Prefer VOWIFIGW_ADMIN_PASSWORD in
+    # environment/service manager for explicit deployments.
+    password_hash: ""
+    session_ttl: "12h"
+
+hal:
+  # Default smartcard backend:
+  #   "ccid" : Pure userspace USB CCID driver via libusb/usbfs (Zero host pcscd dependency! Includes HSIC/Alcor quirks)
+  #   "pcsc" : Compatible PC/SC daemon client (libpcsclite)
+  #   "auto" : Prefer "ccid", fall back to "pcsc" if USB devices are claimed by pcscd
+  driver: "ccid"
+  hotplug_poll_interval: "1500ms"
+  apdu_timeout: "5s"
+  min_pin_retries: 2             # Safety guard: refuse automatic PIN verify if remaining tries <= 2 (prevents PUK lock)
+  esim:
+    lpac_bin: ""                 # Empty = auto-search PATH or ./data/lpac/lpac
+    download_timeout: "300s"
+    auto_process_notifications: true
+
+epdg:
+  ike_rekey_interval: "180m"
+  esp_rekey_interval: "30m"
+  nat_keepalive_interval: "20s"
+  dpd_interval: "25s"
+  dpd_max_retries: 4
+  tun_mtu: 1400                  # Virtual netstack MTU (transparent inner fragmentation when outer PMTU is smaller)
+  # Optional global default SOCKS5 outbound proxy (requires server UDP ASSOCIATE support)
+  # Individual SIM lines can override with proxy_mode: "inherit" | "direct" | "custom"
+  socks5:
+    enabled: false
+    address: ""                  # e.g. "127.0.0.1:1080" or "[2001:db8::1]:1080" (also accepts socks5:// URL)
+    username: ""
+    password: ""
+    remote_dns: ""               # Optional remote DNS host[:port] resolved over SOCKS5 TCP (default 8.8.8.8:53)
+    ip_family: "prefer_ipv4"     # prefer_ipv4 | prefer_ipv6 | ipv4_only | ipv6_only
+  retry:
+    max_attempts: 3
+    base_interval: "15s"
+    max_interval: "120s"
+    auto_recover_network: true
+
+sip:
+  # External SIP Server routing mode:
+  #   "account"    : Single unified SIP port (5060 UDP/TCP, 5061 TLS), routes outbound/inbound by SIP account username
+  #   "port_block" : Legacy compatibility mode (per-SIM dedicated port block: 5060, 5070, ...)
+  #   "both"       : Enable both unified port and per-SIM port blocks
+  # Local SIP state-changing methods require Digest authentication with qop=auth.
+  # Accounts with empty passwords are rejected. TLS uses the server.tls certificate
+  # and requires server.tls.enabled=true.
+  routing_mode: "both"
+  listen_udp: "0.0.0.0:5060"
+  listen_tcp: "0.0.0.0:5060"
+  listen_tls: "0.0.0.0:5061"
+  rtp_port_start: 10000
+  rtp_port_end: 20000
+  ring_timeout: "35s"
+  # Global fallback IMS SIP User-Agent used when a line's user_agent is unset/empty
+  default_user_agent: "iOS/26.6 iPhone"
+
+notifications:
+  webhook:
+    enabled: false
+    url: ""
+    secret: ""
+    incoming_sms: true
+    incoming_call: true
+  telegram:
+    enabled: false
+    bot_token: ""
+    chat_id: ""
+    api_url: "https://api.telegram.org" # Telegram Bot API base URL (self-hosted Bot API servers supported)
+    proxy:                             # Independent Telegram SOCKS5 proxy; unrelated to epdg.socks5
+      enabled: false
+      address: ""
+      username: ""
+      password: ""
+    incoming_sms: true
+    incoming_call: true
+
+logging:
+  level: "info"                  # debug | info | warn | error
+  ring_buffer_size: 2000         # In-memory structured log entries kept for real-time WebUI streaming
+  apdu_trace: false              # Set true only for deep SIM APDU debugging
+  ike_trace: false               # Set true for IKEv2 packet payload dumps

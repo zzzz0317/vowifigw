@@ -1,0 +1,28 @@
+# Binaries
+/bin/
+/vowifigw
+*.exe
+*.test
+*.out
+
+# Runtime data & local configs
+/data/
+config.local.yaml
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.crt
+*.key
+
+# Web build artifacts
+/web/node_modules/
+/web/dist/
+/internal/webui/dist/
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+
+# Stale frontend build output from a previous build run
+/internal/webui/dist-old/

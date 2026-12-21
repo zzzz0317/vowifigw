@@ -1,0 +1,391 @@
+import { create } from 'zustand';
+import type {
+  CallRecord,
+  LineConfig,
+  LineStatus,
+  LogEntry,
+  MessageRecord,
+  SIMIdentity,
+  SOCKS5Config,
+  ThreadSummary,
+} from '../types';
+import { DEFAULT_LANGUAGE, normalizeLanguage, translate, type Language } from '../i18n/translations';
+
+export type TabKey = 'overview' | 'messages' | 'softphone' | 'esim' | 'logs' | 'settings';
+export type AuthStatus = 'checking' | 'authenticated' | 'unauthenticated';
+
+interface IncomingCallAlert {
+  call_id: string;
+  line_id: string;
+  caller: string;
+}
+
+interface GatewayState {
+  authStatus: AuthStatus;
+  authUsername: string;
+  loginSubmitting: boolean;
+  loginError: string;
+  activeTab: TabKey;
+  wsConnected: boolean;
+  cards: SIMIdentity[];
+  lines: LineConfig[];
+  threads: ThreadSummary[];
+  logs: LogEntry[];
+  incomingCall: IncomingCallAlert | null;
+  lastSMSSeq: number;
+  lastSMSEvent: MessageRecord | null;
+  calls: CallRecord[];
+  defaultUserAgent: string;
+  globalSocks5: SOCKS5Config;
+  language: Language;
+
+  setActiveTab: (t: TabKey) => void;
+  setWSConnected: (ok: boolean) => void;
+  setCards: (c: SIMIdentity[]) => void;
+  setLines: (l: LineConfig[]) => void;
+  applyLineStatus: (st: LineStatus) => void;
+  appendLog: (entry: LogEntry) => void;
+  setLogs: (entries: LogEntry[]) => void;
+  setThreads: (t: ThreadSummary[]) => void;
+  notifySMSEvent: (rec: MessageRecord) => void;
+  setIncomingCall: (c: IncomingCallAlert | null) => void;
+  setCalls: (c: CallRecord[]) => void;
+  setDefaultUserAgent: (ua: string) => void;
+  setGlobalSocks5: (cfg: SOCKS5Config) => void;
+  setLanguage: (language: Language) => void;
+
+  checkSession: () => Promise<void>;
+  login: (username: string, password: string) => Promise<boolean>;
+  logout: () => Promise<void>;
+  changeCredentials: (currentPassword: string, username: string, newPassword: string) => Promise<void>;
+  refreshAll: () => Promise<void>;
+}
+
+let csrfToken = '';
+let wsStarted = false;
+let wsConn: WebSocket | null = null;
+let wsReconnectTimer: number | null = null;
+
+export async function apiFetch<T = any>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method || 'GET').toUpperCase();
+  const headers = new Headers(init?.headers);
+  if (!headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && csrfToken) {
+    headers.set('X-CSRF-Token', csrfToken);
+  }
+  const res = await fetch(path, {
+    ...init,
+    credentials: 'same-origin',
+    headers,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && path !== '/api/auth/login' && path !== '/api/auth/session') {
+    handleUnauthorized();
+  }
+  if (!res.ok) {
+    throw new Error(data?.error || `HTTP ${res.status}`);
+  }
+  return data as T;
+}
+
+function resetAuthenticatedData() {
+  return {
+    wsConnected: false,
+    cards: [],
+    lines: [],
+    threads: [],
+    logs: [],
+    incomingCall: null,
+    lastSMSEvent: null,
+    calls: [],
+  };
+}
+
+function handleUnauthorized() {
+  csrfToken = '';
+  stopRealtimeWebSocket();
+  useGatewayStore.setState({
+    authStatus: 'unauthenticated',
+    authUsername: '',
+    loginSubmitting: false,
+    loginError: '',
+    ...resetAuthenticatedData(),
+  });
+}
+
+export const useGatewayStore = create<GatewayState>((set, get) => ({
+  authStatus: 'checking',
+  authUsername: '',
+  loginSubmitting: false,
+  loginError: '',
+  activeTab: 'overview',
+  wsConnected: false,
+  cards: [],
+  lines: [],
+  threads: [],
+  logs: [],
+  incomingCall: null,
+  lastSMSSeq: 0,
+  lastSMSEvent: null,
+  calls: [],
+  defaultUserAgent: 'iOS/26.6 iPhone',
+  globalSocks5: { enabled: false, address: '', ip_family: 'prefer_ipv4' },
+  language: DEFAULT_LANGUAGE,
+
+  setActiveTab: (activeTab) => set({ activeTab }),
+  setWSConnected: (wsConnected) => set({ wsConnected }),
+  setCards: (cards) => set({ cards }),
+  setLines: (lines) => set({ lines }),
+
+  applyLineStatus: (st) =>
+    set((state) => {
+      const idx = state.lines.findIndex((l) => l.id === st.line_id);
+      if (idx < 0) return state;
+      const next = [...state.lines];
+      next[idx] = {
+        ...next[idx],
+        msisdn: st.msisdn || next[idx].msisdn,
+        usb_port_path: st.usb_port_path || next[idx].usb_port_path,
+        status: st,
+      };
+      return { lines: next };
+    }),
+
+  appendLog: (entry) =>
+    set((state) => {
+      const next =
+        state.logs.length >= 1500
+          ? [...state.logs.slice(state.logs.length - 1499), entry]
+          : [...state.logs, entry];
+      return { logs: next };
+    }),
+
+  setLogs: (logs) => set({ logs }),
+  setThreads: (threads) => set({ threads }),
+
+  notifySMSEvent: (rec) => {
+    set((state) => ({ lastSMSSeq: state.lastSMSSeq + 1, lastSMSEvent: rec }));
+    apiFetch<{ threads: ThreadSummary[] }>('/api/messages/threads')
+      .then((d) => set({ threads: d.threads || [] }))
+      .catch(() => {});
+  },
+
+  setIncomingCall: (incomingCall) => set({ incomingCall }),
+  setCalls: (calls) => set({ calls }),
+  setDefaultUserAgent: (defaultUserAgent) => set({ defaultUserAgent }),
+  setGlobalSocks5: (globalSocks5) => set({ globalSocks5 }),
+  setLanguage: (language) => set({ language }),
+
+  checkSession: async () => {
+    try {
+      const res = await fetch('/api/auth/session', { credentials: 'same-origin' });
+      const data = await res.json().catch(() => ({}));
+      if (data.language) {
+        set({ language: normalizeLanguage(data.language) });
+      }
+      if (data.authenticated) {
+        csrfToken = data.csrf_token || '';
+        set({ authStatus: 'authenticated', authUsername: data.username || '' });
+      } else {
+        csrfToken = '';
+        set({ authStatus: 'unauthenticated', authUsername: '' });
+      }
+    } catch {
+      csrfToken = '';
+      set({ authStatus: 'unauthenticated', authUsername: '' });
+    }
+  },
+
+  login: async (username, password) => {
+    set({ loginSubmitting: true, loginError: '' });
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        set({
+          loginSubmitting: false,
+          loginError:
+            data?.error ||
+            translate(get().language, 'login.failed', { status: res.status }),
+        });
+        return false;
+      }
+      csrfToken = data.csrf_token || '';
+      set({
+        authStatus: 'authenticated',
+        authUsername: data.username || username,
+        loginSubmitting: false,
+        loginError: '',
+        language: data.language ? normalizeLanguage(data.language) : get().language,
+        ...resetAuthenticatedData(),
+      });
+      return true;
+    } catch {
+      set({
+        loginSubmitting: false,
+        loginError: translate(get().language, 'login.unreachable'),
+      });
+      return false;
+    }
+  },
+
+  logout: async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // The local UI still clears its authenticated state below.
+    }
+    handleUnauthorized();
+  },
+
+  changeCredentials: async (currentPassword, username, newPassword) => {
+    const data = await apiFetch<{ ok: boolean; username: string }>('/api/auth/credentials', {
+      method: 'POST',
+      body: JSON.stringify({
+        current_password: currentPassword,
+        username,
+        new_password: newPassword,
+      }),
+    });
+    set({ authUsername: data.username || username });
+  },
+
+  refreshAll: async () => {
+    const [rData, lData, tData, logData, cData, sData] = await Promise.all([
+      apiFetch<{ cards: SIMIdentity[] }>('/api/readers').catch(() => ({ cards: [] })),
+      apiFetch<{ lines: LineConfig[] }>('/api/lines').catch(() => ({ lines: [] })),
+      apiFetch<{ threads: ThreadSummary[] }>('/api/messages/threads').catch(() => ({ threads: [] })),
+      apiFetch<{ logs: LogEntry[] }>('/api/logs?limit=400').catch(() => ({ logs: [] })),
+      apiFetch<{ calls: CallRecord[] }>('/api/calls?limit=100').catch(() => ({ calls: [] })),
+      apiFetch<{
+        settings?: {
+          language?: string;
+          sip?: { default_user_agent?: string };
+          epdg?: { socks5?: SOCKS5Config };
+        };
+      }>('/api/settings').catch(() => ({
+        settings: undefined,
+      })),
+    ]);
+    set({
+      cards: rData.cards || [],
+      lines: lData.lines || [],
+      threads: tData.threads || [],
+      logs: logData.logs || [],
+      calls: cData.calls || [],
+      defaultUserAgent: sData.settings?.sip?.default_user_agent || get().defaultUserAgent,
+      globalSocks5: sData.settings?.epdg?.socks5 || get().globalSocks5,
+      language: sData.settings?.language
+        ? normalizeLanguage(sData.settings.language)
+        : get().language,
+    });
+  },
+}));
+
+// Singleton resilient WebSocket connector (zero blind polling!)
+export function startRealtimeWebSocket() {
+  if (wsStarted || useGatewayStore.getState().authStatus !== 'authenticated') return;
+  wsStarted = true;
+
+  const connect = () => {
+    if (!wsStarted) return;
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+    wsConn = ws;
+    const store = useGatewayStore.getState();
+
+    ws.onopen = () => {
+      useGatewayStore.getState().setWSConnected(true);
+      useGatewayStore.getState().refreshAll();
+    };
+
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        const s = useGatewayStore.getState();
+        switch (msg.type) {
+          case 'init':
+            if (msg.cards) s.setCards(msg.cards);
+            break;
+          case 'hal_event':
+            if (msg.cards) s.setCards(msg.cards);
+            break;
+          case 'line_status':
+            if (msg.status) s.applyLineStatus(msg.status);
+            break;
+          case 'sms':
+            if (msg.message) s.notifySMSEvent(msg.message);
+            break;
+          case 'incoming_call':
+            s.setIncomingCall({
+              call_id: msg.call_id,
+              line_id: msg.line_id,
+              caller: msg.caller,
+            });
+            s.setActiveTab('softphone');
+            break;
+          case 'call':
+            apiFetch<{ calls: CallRecord[] }>('/api/calls?limit=100')
+              .then((d) => s.setCalls(d.calls || []))
+              .catch(() => {});
+            break;
+          case 'log':
+            if (msg.entry) s.appendLog(msg.entry);
+            break;
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    };
+
+    ws.onclose = () => {
+      if (wsConn === ws) wsConn = null;
+      store.setWSConnected(false);
+      if (!wsStarted) return;
+      void fetch('/api/auth/session', { credentials: 'same-origin' })
+        .then((res) => res.json().catch(() => ({})))
+        .then((data) => {
+          if (!data?.authenticated) {
+            handleUnauthorized();
+            return;
+          }
+          if (wsStarted) {
+            wsReconnectTimer = window.setTimeout(connect, 2000);
+          }
+        })
+        .catch(() => {
+          if (wsStarted) {
+            wsReconnectTimer = window.setTimeout(connect, 2000);
+          }
+        });
+    };
+    ws.onerror = () => {
+      ws.close();
+    };
+  };
+
+  connect();
+}
+
+export function stopRealtimeWebSocket() {
+  wsStarted = false;
+  if (wsReconnectTimer !== null) {
+    window.clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+  if (wsConn) {
+    const ws = wsConn;
+    wsConn = null;
+    ws.onclose = null;
+    ws.onerror = null;
+    ws.close();
+  }
+  useGatewayStore.getState().setWSConnected(false);
+}

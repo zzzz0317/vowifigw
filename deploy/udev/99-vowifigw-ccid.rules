@@ -1,0 +1,7 @@
+# USB CCID Smart Card Readers — rootless access for 'plugdev' group & logged-in seat user
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTRS{bInterfaceClass}=="0b", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{bInterfaceClass}=="0b", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+
+# Known quirky USB CCID Readers (HSIC 1d99:0016, Alcor 2ce3:9563)
+SUBSYSTEM=="usb", ATTR{idVendor}=="1d99", ATTR{idProduct}=="0016", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="2ce3", ATTR{idProduct}=="9563", MODE="0660", GROUP="plugdev", TAG+="uaccess"

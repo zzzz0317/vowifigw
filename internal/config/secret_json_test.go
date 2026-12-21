@@ -1,0 +1,95 @@
+package config
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func TestSensitiveConfigFieldsAreMaskedInJSON(t *testing.T) {
+	wire := struct {
+		Line          LineConfig          `json:"line"`
+		Notifications NotificationsConfig `json:"notifications"`
+	}{
+		Line: LineConfig{
+			ID:          "1",
+			SIPAccounts: []SIPAccount{{Username: "alice", Password: "sip-secret-2026"}},
+			WebRTC:      WebRTCLineSetup{Enabled: true, Username: "webrtc-1", Password: "webrtc-secret-2026"},
+		},
+		Notifications: NotificationsConfig{
+			Webhook: WebhookConfig{Enabled: true, URL: "https://example.com/hook", Secret: "webhook-secret-2026"},
+			Telegram: TelegramConfig{
+				Enabled:  true,
+				BotToken: "telegram-token-2026",
+				APIURL:   "https://telegram.example.com",
+				Proxy: SOCKS5Config{
+					Enabled:  true,
+					Address:  "127.0.0.1:1080",
+					Username: "tgproxy",
+					Password: "telegram-proxy-secret-2026",
+				},
+				ChatID: "12345",
+			},
+		},
+	}
+	raw, err := json.Marshal(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"sip-secret-2026", "webrtc-secret-2026", "webhook-secret-2026", "telegram-token-2026", "telegram-proxy-secret-2026"} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("JSON leaked %q: %s", secret, raw)
+		}
+	}
+
+	var decoded struct {
+		Line struct {
+			SIPAccounts []map[string]any `json:"sip_accounts"`
+			WebRTC      map[string]any   `json:"webrtc"`
+		} `json:"line"`
+		Notifications struct {
+			Webhook  map[string]any `json:"webhook"`
+			Telegram map[string]any `json:"telegram"`
+		} `json:"notifications"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := decoded.Line.SIPAccounts[0]["password"]; exists {
+		t.Fatal("SIP account response includes password field")
+	}
+	if decoded.Line.SIPAccounts[0]["has_password"] != true {
+		t.Fatal("SIP account response lacks has_password=true")
+	}
+	if _, exists := decoded.Line.WebRTC["password"]; exists {
+		t.Fatal("WebRTC response includes password field")
+	}
+	if decoded.Line.WebRTC["has_password"] != true {
+		t.Fatal("WebRTC response lacks has_password=true")
+	}
+	if _, exists := decoded.Notifications.Webhook["secret"]; exists {
+		t.Fatal("webhook response includes secret field")
+	}
+	if decoded.Notifications.Webhook["has_secret"] != true {
+		t.Fatal("webhook response lacks has_secret=true")
+	}
+	if _, exists := decoded.Notifications.Telegram["bot_token"]; exists {
+		t.Fatal("telegram response includes bot_token field")
+	}
+	if decoded.Notifications.Telegram["has_token"] != true {
+		t.Fatal("telegram response lacks has_token=true")
+	}
+	if decoded.Notifications.Telegram["api_url"] != "https://telegram.example.com" {
+		t.Fatalf("telegram api_url missing from response: %#v", decoded.Notifications.Telegram)
+	}
+	tgProxy, ok := decoded.Notifications.Telegram["proxy"].(map[string]any)
+	if !ok {
+		t.Fatalf("telegram proxy missing from response: %#v", decoded.Notifications.Telegram)
+	}
+	if _, exists := tgProxy["password"]; exists {
+		t.Fatal("telegram proxy response includes password field")
+	}
+	if tgProxy["has_password"] != true {
+		t.Fatal("telegram proxy response lacks has_password=true")
+	}
+}

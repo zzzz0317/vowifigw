@@ -1,0 +1,164 @@
+# VoWiFiGW (`vowifigw`)
+
+[English](README.md)
+
+VoWiFiGW 是一个可自托管的多 SIM 卡 **VoWiFi（Voice & SMS over Wi-Fi）→ SIP** 网关。它将一个或多个 USB 智能卡读卡器及 SIM 卡接入本地 SIP 客户端，并提供浏览器管理控制台。本项目参考 [pagecat/vowifi_gateway](https://github.com/pagecat/vowifi_gateway) 开发，使用 Go 重新实现。
+
+## 功能简介
+
+- **多卡 VoWiFi**：支持多张 SIM 卡并发上线，每张卡可独立启停、重连并查看状态。
+- **纯用户态读卡**：内置基于 libusb 的 USB CCID 驱动，也可选用 PC/SC 兼容后端，无需宿主机运行 `pcscd`，也无需为特殊读卡器打驱动补丁。
+- **纯用户态 IPsec**：SWu ePDG（IKEv2 / EAP-AKA）和 IMS `sec-agree` IPsec 均在用户态完成，不依赖 `/dev/net/tun`、`CAP_NET_ADMIN` 或内核 XFRM。
+- **短信**：可在 WebUI 或 API 中收发短信，支持 GSM-7/UCS-2、长短信拼接，并使用 SQLite WAL 持久化。
+- **语音**：提供 AMR-NB ↔ G.711 PCMU 媒体桥、内置浏览器软电话和本地 SIP 接入。
+- **SIP 接入**：支持按 SIP 账号在统一端口路由、每卡独立端口段，或同时启用两种方式；支持 UDP、TCP、TLS 和 Digest 认证。
+- **Web 管理控制台**：提供线路总览、短信中心、软电话、实时日志、全局配置以及英文/简体中文界面。
+- **通知推送**：新短信和来电支持 Webhook 与 Telegram 推送，Telegram 可单独配置代理。
+- **eSIM 管理**：支持本地 `lpac` 以及 ESTKme Max/Plus+ 配置切换（见下方测试状态说明）。
+
+## 本项目的优势
+
+与早期「每张 SIM 卡一个容器」的方案相比，本项目以**单个 Go 二进制文件内嵌 WebUI** 交付，一个实例即可承载多张 SIM 卡，无需为每张卡启动容器和 Asterisk。读卡、IPsec、IMS、短信和媒体处理均在进程内完成，不要求宿主机安装 `pcscd`、创建 TUN 设备或赋予 root 权限。读卡器和 SIM 卡会结合卡身份与 USB 拓扑路径进行绑定，减少换槽后串卡或误操作 PIN 的风险。所有线路、短信和配置集中在一个控制台中管理，数据保存在本地。
+
+## 项目状态
+
+- **SIM 卡功能已使用 giffgaff 完成测试。** 其他运营商、国家和地区的 ePDG/IMS 实现可能不同，尚未逐一验证。
+- **eSIM 功能尚未测试。** eSIM 页面和 `lpac` 集成属于实验性功能，请自行评估风险后使用。
+
+## 快速开始
+
+### 运行要求
+
+- 主要支持 Ubuntu 26.04 LTS。
+- 本地编译需要 Go 1.27+ 和 Node.js 22+。
+- 需要 USB CCID 读卡器，以及一张已由运营商开通 VoWiFi 服务的 SIM 卡。
+
+### 方式一：本地安装
+
+安装编译和运行依赖（无需安装 `pcscd`）：
+
+```bash
+sudo apt-get update && sudo apt-get install -y \
+  golang-go npm sqlite3 pkg-config gcc make \
+  libusb-1.0-0-dev libpcsclite-dev libopencore-amrnb-dev
+```
+
+编译前端和单一可执行文件：
+
+```bash
+cd web && npm install && cd ..
+make all
+```
+
+配置普通用户访问 USB 读卡器的权限：
+
+```bash
+sudo cp deploy/udev/99-vowifigw-ccid.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules && sudo udevadm trigger
+sudo usermod -aG plugdev "$USER"   # 需要重新登录后生效
+```
+
+启动网关。如果配置文件不存在，首次启动会自动生成默认配置：
+
+```bash
+./bin/vowifigw -config ./data/config.yaml
+```
+
+浏览器访问 `https://<服务器IP>:8443`。未配置证书时会自动生成自签名 TLS 证书。如果未提供管理员密码，程序会在首次启动时随机生成一次并打印在启动日志中。
+
+### 方式二：Docker Compose 安装
+
+在仓库根目录执行：
+
+```bash
+docker compose -f deploy/docker/docker-compose.yml up -d --build
+```
+
+Compose 配置会透传 USB 设备、使用 host 网络，并将数据保存在 `./data`。容器不依赖宿主机 `pcscd`、`/dev/net/tun` 或 Docker socket。如需设置管理员密码，请在启动前取消注释或添加 Compose 文件中的 `VOWIFIGW_ADMIN_PASSWORD` 环境变量。查看首次启动密码或日志：
+
+```bash
+docker logs vowifigw
+```
+
+然后打开 `https://<服务器IP>:8443`。
+
+## 编译方式
+
+```bash
+make all            # 编译前端和 Go 程序，输出 bin/vowifigw
+make web            # 仅编译 React 前端
+make backend        # 仅编译 Go 程序（需已编译前端）
+make test           # 运行带竞态检测的 Go 测试
+make docker-build   # 构建 Docker 镜像
+make clean          # 清理编译产物
+```
+
+`make backend` 会通过 CGO 使用读卡器与 AMR 编解码相关的系统库。在全新检出中，安装前端和系统依赖后直接执行 `make all` 即可完成完整编译。
+
+安装 systemd 服务：
+
+```bash
+sudo make install-systemd
+```
+
+该命令会安装程序、配置、udev 规则和 systemd 单元，并启用服务。
+
+## 诊断方式
+
+程序内置读卡器、SWu 隧道和 IMS 注册链路的诊断命令：
+
+```bash
+# 无需 pcscd，列出 USB 读卡器及 SIM 卡身份信息
+./bin/vowifigw readers --driver ccid
+
+# 需要时打印原始 APDU 交互
+./bin/vowifigw readers --driver ccid --apdu-trace
+
+# 测试单卡 ePDG IKEv2 / EAP-AKA 隧道
+./bin/vowifigw tunnel-test --duration 15s
+
+# 测试完整的 ePDG → IMS IPsec → IMS-AKA REGISTER 流程
+./bin/vowifigw ims-test --duration 30s
+
+# 注册成功后可选发送一条测试短信
+./bin/vowifigw ims-test --duration 30s --send-sms-to +447700900000
+```
+
+在子命令后加 `-h` 可查看全部参数，例如 `--driver`、`--pin`、`--imei`、`--epdg`、`--socks5`、`--reader`。运行日志也可在 WebUI、标准输出/journald 或 `docker logs` 中查看。需要更详细的日志时设置 `VOWIFIGW_LOG_LEVEL=debug`；仅在排查 APDU 或 IKEv2 问题时开启 `VOWIFIGW_APDU_TRACE`、`VOWIFIGW_IKE_TRACE`。
+
+## 环境变量
+
+环境变量会覆盖 `config.yaml` 中的对应配置。下方未列出的配置项请参考 [configs/config.example.yaml](configs/config.example.yaml)。
+
+| 变量 | 说明 |
+| :--- | :--- |
+| `VOWIFIGW_LISTEN` | 管理控制台/WebUI 监听地址，例如 `0.0.0.0:8443`。 |
+| `VOWIFIGW_DATA_DIR` | 数据目录，用于存放 SQLite 数据库、证书和生成文件。 |
+| `VOWIFIGW_ADVERTISE_ADDR` | 向外部 SIP 客户端公布的局域网地址；留空时自动探测。 |
+| `VOWIFIGW_HAL_DRIVER` | 读卡后端：`ccid`（默认）、`pcsc` 或 `auto`。 |
+| `VOWIFIGW_LANGUAGE` | WebUI 语言：`en`（默认）或 `zh-CN`。 |
+| `VOWIFIGW_LOG_LEVEL` | 日志级别：`debug`、`info`、`warn` 或 `error`。 |
+| `VOWIFIGW_APDU_TRACE` | 设为 `true`/`1` 时打印 SIM APDU 调试信息。 |
+| `VOWIFIGW_IKE_TRACE` | 设为 `true`/`1` 时打印 IKEv2 数据包调试信息。 |
+| `VOWIFIGW_TLS_ENABLED` | 设为 `true`/`1` 时开启管理控制台 TLS。 |
+| `VOWIFIGW_ADMIN_USERNAME` | 覆盖管理员用户名。 |
+| `VOWIFIGW_ADMIN_PASSWORD` | 覆盖管理员密码（至少 12 个字符）。 |
+| `VOWIFIGW_ADMIN_PASSWORD_HASH` | 预计算的 PBKDF2 密码哈希，优先级高于 `VOWIFIGW_ADMIN_PASSWORD`。 |
+| `VOWIFIGW_SESSION_TTL` | 管理会话有效期，例如 `12h`。 |
+| `VOWIFIGW_DEFAULT_USER_AGENT` | 未单独配置时的默认 IMS SIP User-Agent。 |
+| `VOWIFIGW_SOCKS5_ENABLED` | 设为 `true`/`1` 时通过全局 SOCKS5 代理发起 ePDG 连接。 |
+| `VOWIFIGW_SOCKS5_ADDR` | 全局 SOCKS5 代理地址。 |
+| `VOWIFIGW_SOCKS5_USER` | 全局 SOCKS5 用户名。 |
+| `VOWIFIGW_SOCKS5_PASS` | 全局 SOCKS5 密码。 |
+| `VOWIFIGW_SOCKS5_REMOTE_DNS` | 通过 SOCKS5 TCP 进行远程解析时使用的 DNS 服务器。 |
+| `VOWIFIGW_SOCKS5_IP_FAMILY` | 代理使用的地址族：`prefer_ipv4`、`prefer_ipv6`、`ipv4_only` 或 `ipv6_only`。 |
+
+`VOWIFIGW_ADMIN_PASSWORD` 和 `VOWIFIGW_ADMIN_PASSWORD_HASH` 仅在启动时读取一次，不会传递给子进程。通过环境变量提供的管理员凭据无法在 WebUI 中修改，请修改变量后重启服务。
+
+## 开发说明
+
+本项目的初始开发与后续维护由 **Antigravity** 和 **DeepSeek Harness** 协助完成。项目参考了 [pagecat/vowifi_gateway](https://github.com/pagecat/vowifi_gateway) 的设计与行为，原始实现和背景请参考该项目。
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE) 开源许可。

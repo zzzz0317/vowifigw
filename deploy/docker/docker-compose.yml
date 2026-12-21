@@ -1,0 +1,26 @@
+services:
+  vowifigw:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: vowifigw:latest
+    container_name: vowifigw
+    restart: unless-stopped
+    # Pass USB bus directly to userspace CCID driver — NO host /usr/sbin/pcscd, NO /var/run/docker.sock, NO /dev/net/tun needed!
+    devices:
+      - "/dev/bus/usb:/dev/bus/usb"
+    # Allow libusb device open for hotplugged USB readers inside container without full --privileged
+    device_cgroup_rules:
+      - "c 189:* rmw"
+    network_mode: host
+    volumes:
+      - ../../data:/data
+    environment:
+      - VOWIFIGW_DATA_DIR=/data
+      - VOWIFIGW_LISTEN=0.0.0.0:8443
+      - VOWIFIGW_HAL_DRIVER=ccid
+      # Optional: set a management password explicitly. If omitted, a random
+      # bootstrap password is generated once and printed via "docker logs".
+      # - VOWIFIGW_ADMIN_PASSWORD=replace-with-a-strong-password
+      # Optional: pin LAN IP advertised to external SIP clients (auto-detected when omitted)
+      # - VOWIFIGW_ADVERTISE_ADDR=192.168.1.100

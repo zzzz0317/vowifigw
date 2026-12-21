@@ -1,0 +1,164 @@
+# VoWiFiGW (`vowifigw`)
+
+[简体中文](README.zh-CN.md)
+
+VoWiFiGW is a self-hosted, multi-SIM **VoWiFi (Voice & SMS over Wi-Fi) → SIP** gateway. It bridges one or more USB smart-card readers and SIM cards to local SIP clients and provides a browser-based management console. The project is developed with reference to [pagecat/vowifi_gateway](https://github.com/pagecat/vowifi_gateway), but is a clean-room rewrite in Go.
+
+## Features
+
+- **Multi-SIM VoWiFi**: Attach several SIM cards concurrently, with independent start/stop/reconnect and per-line status.
+- **Pure userspace smart-card access**: Built-in USB CCID driver over libusb, with optional PC/SC compatibility. No host `pcscd` or vendor driver patches are required.
+- **Pure userspace IPsec**: SWu ePDG (IKEv2/EAP-AKA) and IMS `sec-agree` IPsec run in userspace, so no `/dev/net/tun`, `CAP_NET_ADMIN`, or kernel XFRM setup is needed.
+- **SMS**: Send and receive SMS from the WebUI or API, with GSM-7/UCS-2 support, concatenated long-SMS handling, and SQLite WAL persistence.
+- **Voice**: AMR-NB ↔ G.711 PCMU media bridge, an integrated browser softphone, and local SIP access.
+- **SIP access**: Unified port routing by SIP account, per-line port blocks, or both; UDP, TCP, and TLS transports with Digest authentication.
+- **Web management console**: Live line overview, SMS center, softphone, streaming logs, configuration, and English/Simplified-Chinese UI.
+- **Notifications**: Webhook and Telegram notifications for incoming SMS and calls, including an independent Telegram proxy setting.
+- **eSIM management**: Local `lpac` integration and ESTKme Max/Plus+ profile switching (see the status note below).
+
+## Why VoWiFiGW
+
+Compared with the original container-per-SIM design, VoWiFiGW ships as a **single Go binary with an embedded web UI**, so one deployment can serve many SIM cards without starting a separate container or Asterisk instance for each line. Card access, IPsec, IMS, SMS, and media processing are all handled in-process, and the gateway does not require host `pcscd`, TUN devices, or root privileges. Reader and SIM binding follows the card identity and USB topology, which reduces slot confusion and prevents the wrong SIM from being activated or PIN-verified. Everything is managed from one console with persistent local storage.
+
+## Project status
+
+- **SIM-card functionality has been tested with giffgaff.** Other carriers, countries, and ePDG/IMS variants have not been exhaustively tested and may behave differently.
+- **eSIM functionality has not been tested.** The eSIM pages and `lpac` integration are provided experimentally; use them at your own risk.
+
+## Quick start
+
+### Prerequisites
+
+- Ubuntu 26.04 LTS is the primary supported target.
+- Go 1.27+ and Node.js 22+ for local builds.
+- A USB CCID smart-card reader and a SIM card with VoWiFi service enabled by the carrier.
+
+### Option 1: Local installation
+
+Install build and runtime dependencies (no `pcscd` needed):
+
+```bash
+sudo apt-get update && sudo apt-get install -y \
+  golang-go npm sqlite3 pkg-config gcc make \
+  libusb-1.0-0-dev libpcsclite-dev libopencore-amrnb-dev
+```
+
+Build the web UI and the single binary:
+
+```bash
+cd web && npm install && cd ..
+make all
+```
+
+Allow a non-root user to access USB readers:
+
+```bash
+sudo cp deploy/udev/99-vowifigw-ccid.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules && sudo udevadm trigger
+sudo usermod -aG plugdev "$USER"   # log out and back in for this to take effect
+```
+
+Start the gateway. If the configuration file does not exist, a default one is generated on first start:
+
+```bash
+./bin/vowifigw -config ./data/config.yaml
+```
+
+Open `https://<host-ip>:8443`. A self-signed TLS certificate is generated automatically when no certificate is configured. If no administrator password is supplied, a random one is printed once in the startup log.
+
+### Option 2: Docker Compose
+
+From the repository root:
+
+```bash
+docker compose -f deploy/docker/docker-compose.yml up -d --build
+```
+
+The Compose file passes through USB devices, uses host networking, and stores data in `./data`. The container does not require host `pcscd`, `/dev/net/tun`, or the Docker socket. To set an administrator password, uncomment or add `VOWIFIGW_ADMIN_PASSWORD` under `environment` in the Compose file before starting. Check the initial password or logs with:
+
+```bash
+docker logs vowifigw
+```
+
+Then open `https://<host-ip>:8443`.
+
+## Building
+
+```bash
+make all            # Build web UI + Go binary → bin/vowifigw
+make web            # Build only the React web UI
+make backend        # Build only the Go binary (assumes UI is built)
+make test           # Run Go tests with the race detector
+make docker-build   # Build the Docker image
+make clean          # Remove build artifacts
+```
+
+`make backend` uses CGO for the userspace reader and AMR codec dependencies. For a complete build from a clean checkout, use `make all` after installing the frontend and system dependencies.
+
+A systemd service can be installed with:
+
+```bash
+sudo make install-systemd
+```
+
+This installs the binary, configuration, udev rule, and unit file, then enables the service.
+
+## Diagnostics
+
+The binary includes built-in diagnostic commands for checking the reader, the SWu tunnel, and the IMS registration path:
+
+```bash
+# List USB readers and SIM identity information without pcscd
+./bin/vowifigw readers --driver ccid
+
+# Print raw APDU exchanges if needed
+./bin/vowifigw readers --driver ccid --apdu-trace
+
+# Test the ePDG IKEv2 / EAP-AKA tunnel for a single SIM
+./bin/vowifigw tunnel-test --duration 15s
+
+# Test the full ePDG → IMS IPsec → IMS-AKA REGISTER path
+./bin/vowifigw ims-test --duration 30s
+
+# Optionally send a test SMS after registration
+./bin/vowifigw ims-test --duration 30s --send-sms-to +447700900000
+```
+
+Use `-h` after a subcommand to see all available flags, such as `--driver`, `--pin`, `--imei`, `--epdg`, `--socks5`, and `--reader`. Runtime logs are also available in the WebUI, on stdout/journald, or through `docker logs`. Set `VOWIFIGW_LOG_LEVEL=debug` for verbose logging, and use `VOWIFIGW_APDU_TRACE` or `VOWIFIGW_IKE_TRACE` only when deep protocol debugging is required.
+
+## Environment variables
+
+Environment variables override values in `config.yaml`. Configuration fields not listed below are available in [configs/config.example.yaml](configs/config.example.yaml).
+
+| Variable | Description |
+| :--- | :--- |
+| `VOWIFIGW_LISTEN` | Management/WebUI listen address, e.g. `0.0.0.0:8443`. |
+| `VOWIFIGW_DATA_DIR` | Data directory for SQLite, certificates, and generated files. |
+| `VOWIFIGW_ADVERTISE_ADDR` | LAN address advertised to external SIP clients; auto-detected when empty. |
+| `VOWIFIGW_HAL_DRIVER` | Smart-card backend: `ccid` (default), `pcsc`, or `auto`. |
+| `VOWIFIGW_LANGUAGE` | WebUI language: `en` (default) or `zh-CN`. |
+| `VOWIFIGW_LOG_LEVEL` | Log level: `debug`, `info`, `warn`, or `error`. |
+| `VOWIFIGW_APDU_TRACE` | Set to `true`/`1` to print SIM APDU traces. |
+| `VOWIFIGW_IKE_TRACE` | Set to `true`/`1` to print IKEv2 packet details. |
+| `VOWIFIGW_TLS_ENABLED` | Set to `true`/`1` to enable TLS for the management console. |
+| `VOWIFIGW_ADMIN_USERNAME` | Administrator username override. |
+| `VOWIFIGW_ADMIN_PASSWORD` | Administrator password override (minimum 12 characters). |
+| `VOWIFIGW_ADMIN_PASSWORD_HASH` | Precomputed PBKDF2 password hash; takes precedence over `VOWIFIGW_ADMIN_PASSWORD`. |
+| `VOWIFIGW_SESSION_TTL` | Management session lifetime, e.g. `12h`. |
+| `VOWIFIGW_DEFAULT_USER_AGENT` | Fallback IMS SIP User-Agent for lines without their own value. |
+| `VOWIFIGW_SOCKS5_ENABLED` | Set to `true`/`1` to route ePDG traffic through the global SOCKS5 proxy. |
+| `VOWIFIGW_SOCKS5_ADDR` | Global SOCKS5 proxy address. |
+| `VOWIFIGW_SOCKS5_USER` | Global SOCKS5 username. |
+| `VOWIFIGW_SOCKS5_PASS` | Global SOCKS5 password. |
+| `VOWIFIGW_SOCKS5_REMOTE_DNS` | DNS server used over SOCKS5 TCP for remote resolution. |
+| `VOWIFIGW_SOCKS5_IP_FAMILY` | Proxy address family: `prefer_ipv4`, `prefer_ipv6`, `ipv4_only`, or `ipv6_only`. |
+
+`VOWIFIGW_ADMIN_PASSWORD` and `VOWIFIGW_ADMIN_PASSWORD_HASH` are read once at startup and are not inherited by child processes. Since credentials supplied through environment variables are not managed by the WebUI, change the variable and restart the service to update them.
+
+## Development
+
+Initial development and ongoing maintenance have been assisted by **Antigravity** and **DeepSeek Harness**. The project is based on ideas and behavior from [pagecat/vowifi_gateway](https://github.com/pagecat/vowifi_gateway); see that project for the original implementation and background.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).

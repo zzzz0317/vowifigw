@@ -29,6 +29,8 @@ hal:
   #   "pcsc" : Compatible PC/SC daemon client (libpcsclite)
   #   "auto" : Prefer "ccid", fall back to "pcsc" if USB devices are claimed by pcscd
   driver: "ccid"
+  # Periodic reader/card polling interval; "0s" disables the periodic ticker
+  # (startup scan, USB uevents, and manual scans in the WebUI still work).
   hotplug_poll_interval: "1500ms"
   apdu_timeout: "5s"
   min_pin_retries: 2             # Safety guard: refuse automatic PIN verify if remaining tries <= 2 (prevents PUK lock)

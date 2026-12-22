@@ -59,9 +59,9 @@ func NewUSBBackend(logger *slog.Logger, timeoutMs int, apduTrace bool) (*USBBack
 	if timeoutMs <= 0 {
 		timeoutMs = 5000
 	}
-	var ctx *C.libusb_context
-	if rc := C.libusb_init(&ctx); rc != 0 {
-		return nil, fmt.Errorf("ccid: libusb_init failed: %s (%d)", usbErrStr(rc), int(rc))
+	ctx, err := newLibusbContext()
+	if err != nil {
+		return nil, err
 	}
 	return &USBBackend{
 		ctx:              ctx,
@@ -72,6 +72,14 @@ func NewUSBBackend(logger *slog.Logger, timeoutMs int, apduTrace bool) (*USBBack
 		nameCache:        make(map[string]string),
 		safeSpeedReaders: make(map[string]bool),
 	}, nil
+}
+
+func newLibusbContext() (*C.libusb_context, error) {
+	var ctx *C.libusb_context
+	if rc := C.libusb_init(&ctx); rc != 0 {
+		return nil, fmt.Errorf("ccid: libusb_init failed: %s (%d)", usbErrStr(rc), int(rc))
+	}
+	return ctx, nil
 }
 
 func (b *USBBackend) isSafeSpeed(readerID string) bool {
@@ -123,8 +131,19 @@ type discoveredCCID struct {
 }
 
 func (b *USBBackend) scanDevices() ([]discoveredCCID, error) {
+	// Enumerate with a fresh libusb context on every call. libusb caches its
+	// device list and only adds hotplugged devices after receiving udev events;
+	// those events are not delivered inside containers (no udev daemon/netns
+	// event stream). A fresh context re-scans sysfs and sees readers attached
+	// after startup (e.g. Docker bind-mounted /dev/bus/usb).
+	ctx, err := newLibusbContext()
+	if err != nil {
+		return nil, err
+	}
+	defer C.libusb_exit(ctx)
+
 	var list **C.libusb_device
-	n := C.libusb_get_device_list(b.ctx, &list)
+	n := C.libusb_get_device_list(ctx, &list)
 	if n < 0 {
 		return nil, fmt.Errorf("ccid: libusb_get_device_list: %s", usbErrStr(C.int(n)))
 	}
@@ -303,7 +322,7 @@ func (b *USBBackend) Connect(_ context.Context, readerID string) (hal.CardSessio
 		return nil, fmt.Errorf("%w: %s", hal.ErrReaderNotFound, readerID)
 	}
 
-	handle, err := b.openInterface(*target)
+	handle, libCtx, err := b.openInterface(*target)
 	if err != nil {
 		return nil, err
 	}
@@ -314,6 +333,7 @@ func (b *USBBackend) Connect(_ context.Context, readerID string) (hal.CardSessio
 		info:              *target,
 		slot:              targetSlot,
 		handle:            handle,
+		libCtx:            libCtx,
 		forceDefaultSpeed: b.isSafeSpeed(readerID),
 	}
 
@@ -326,11 +346,21 @@ func (b *USBBackend) Connect(_ context.Context, readerID string) (hal.CardSessio
 	return sess, nil
 }
 
-func (b *USBBackend) openInterface(d discoveredCCID) (*C.libusb_device_handle, error) {
+func (b *USBBackend) openInterface(d discoveredCCID) (*C.libusb_device_handle, *C.libusb_context, error) {
+	// Use a fresh context so devices added after startup are visible too.
+	ctx, err := newLibusbContext()
+	if err != nil {
+		return nil, nil, err
+	}
+	fail := func(err error) (*C.libusb_device_handle, *C.libusb_context, error) {
+		C.libusb_exit(ctx)
+		return nil, nil, err
+	}
+
 	var list **C.libusb_device
-	n := C.libusb_get_device_list(b.ctx, &list)
+	n := C.libusb_get_device_list(ctx, &list)
 	if n < 0 {
-		return nil, fmt.Errorf("ccid: list devices: %s", usbErrStr(C.int(n)))
+		return fail(fmt.Errorf("ccid: list devices: %s", usbErrStr(C.int(n))))
 	}
 	defer C.libusb_free_device_list(list, 1)
 
@@ -340,28 +370,28 @@ func (b *USBBackend) openInterface(d discoveredCCID) (*C.libusb_device_handle, e
 			var h *C.libusb_device_handle
 			rc := C.libusb_open(dev, &h)
 			if rc != 0 {
-				return nil, fmt.Errorf("ccid: libusb_open(%s): %s (check udev permissions or pcscd conflict)", d.portPath, usbErrStr(rc))
+				return fail(fmt.Errorf("ccid: libusb_open(%s): %s (check udev permissions or pcscd conflict)", d.portPath, usbErrStr(rc)))
 			}
 			_ = C.libusb_set_auto_detach_kernel_driver(h, 1)
 			rc = C.libusb_claim_interface(h, C.int(d.ifNum))
 			if rc != 0 {
 				C.libusb_close(h)
 				if rc == C.LIBUSB_ERROR_BUSY {
-					return nil, fmt.Errorf("%w: USB interface %s claimed by another process (e.g. pcscd)", hal.ErrReaderBusy, d.portPath)
+					return fail(fmt.Errorf("%w: USB interface %s claimed by another process (e.g. pcscd)", hal.ErrReaderBusy, d.portPath))
 				}
-				return nil, fmt.Errorf("ccid: libusb_claim_interface(%s): %s", d.portPath, usbErrStr(rc))
+				return fail(fmt.Errorf("ccid: libusb_claim_interface(%s): %s", d.portPath, usbErrStr(rc)))
 			}
 			if d.altSet != 0 {
 				C.libusb_set_interface_alt_setting(h, C.int(d.ifNum), C.int(d.altSet))
 			}
-			return h, nil
+			return h, ctx, nil
 		}
 	}
-	return nil, fmt.Errorf("%w: USB device %s disappeared", hal.ErrReaderNotFound, d.portPath)
+	return fail(fmt.Errorf("%w: USB device %s disappeared", hal.ErrReaderNotFound, d.portPath))
 }
 
 func (b *USBBackend) probeSlotPresence(d discoveredCCID, slot uint8) (bool, string) {
-	h, err := b.openInterface(d)
+	h, libCtx, err := b.openInterface(d)
 	if err != nil {
 		return false, ""
 	}
@@ -370,6 +400,7 @@ func (b *USBBackend) probeSlotPresence(d discoveredCCID, slot uint8) (bool, stri
 		info:    d,
 		slot:    slot,
 		handle:  h,
+		libCtx:  libCtx,
 	}
 	defer func() { _ = tmp.closeInternal() }()
 
@@ -437,6 +468,7 @@ type usbCardSession struct {
 	info              discoveredCCID
 	slot              uint8
 	handle            *C.libusb_device_handle
+	libCtx            *C.libusb_context
 	seq               atomic.Uint32
 	inTx              atomic.Int32
 	lastOKNano        atomic.Int64
@@ -985,6 +1017,10 @@ func (s *usbCardSession) closeInternal() error {
 		C.libusb_release_interface(s.handle, C.int(s.info.ifNum))
 		C.libusb_close(s.handle)
 		s.handle = nil
+	}
+	if s.libCtx != nil {
+		C.libusb_exit(s.libCtx)
+		s.libCtx = nil
 	}
 	return nil
 }

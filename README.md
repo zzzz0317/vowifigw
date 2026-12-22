@@ -74,7 +74,7 @@ From the repository root:
 docker compose -f deploy/docker/docker-compose.yml up -d --build
 ```
 
-The Compose file passes through USB devices, uses host networking, and stores data in `./data`. The container does not require host `pcscd`, `/dev/net/tun`, or the Docker socket. To set an administrator password, uncomment or add `VOWIFIGW_ADMIN_PASSWORD` under `environment` in the Compose file before starting. Check the initial password or logs with:
+The Compose file bind-mounts the live host USB bus (`/dev/bus/usb`), so readers plugged in after the container starts are detected without restarting it. It uses host networking and stores data in `./data`. The container does not require host `pcscd`, `/dev/net/tun`, or the Docker socket. To set an administrator password, uncomment or add `VOWIFIGW_ADMIN_PASSWORD` under `environment` in the Compose file before starting. Check the initial password or logs with:
 
 ```bash
 docker logs vowifigw

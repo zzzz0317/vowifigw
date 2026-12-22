@@ -6,15 +6,17 @@ services:
     image: vowifigw:latest
     container_name: vowifigw
     restart: unless-stopped
-    # Pass USB bus directly to userspace CCID driver — NO host /usr/sbin/pcscd, NO /var/run/docker.sock, NO /dev/net/tun needed!
-    devices:
-      - "/dev/bus/usb:/dev/bus/usb"
+    # Bind-mount the live USB bus directory so readers plugged in after the
+    # container starts appear immediately inside the container.
+    # Do NOT use `devices:` for /dev/bus/usb: Docker snapshots those device
+    # nodes at container creation and hotplugged readers never show up.
     # Allow libusb device open for hotplugged USB readers inside container without full --privileged
     device_cgroup_rules:
       - "c 189:* rmw"
     network_mode: host
     volumes:
       - ../../data:/data
+      - /dev/bus/usb:/dev/bus/usb
     environment:
       - VOWIFIGW_DATA_DIR=/data
       - VOWIFIGW_LISTEN=0.0.0.0:8443

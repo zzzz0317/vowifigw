@@ -348,9 +348,6 @@ func New(backend hal.Backend, logger *slog.Logger, pollInterval time.Duration, m
 	if logger == nil {
 		logger = slog.Default()
 	}
-	if pollInterval <= 0 {
-		pollInterval = 1500 * time.Millisecond
-	}
 	if minPINTries < 1 {
 		minPINTries = 2
 	}
@@ -550,8 +547,14 @@ func (m *Manager) Run(ctx context.Context) {
 		}
 	})
 
-	ticker := time.NewTicker(m.pollInterval)
-	defer ticker.Stop()
+	var tickCh <-chan time.Time
+	if m.pollInterval > 0 {
+		ticker := time.NewTicker(m.pollInterval)
+		defer ticker.Stop()
+		tickCh = ticker.C
+	} else {
+		m.logger.Info("periodic HAL hotplug polling disabled; relying on USB uevents and manual scans")
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -560,7 +563,7 @@ func (m *Manager) Run(ctx context.Context) {
 			if _, err := m.ScanOnce(ctx); err != nil {
 				m.logger.Debug("uevent hotplug scan warning", slog.String("err", err.Error()))
 			}
-		case <-ticker.C:
+		case <-tickCh:
 			if _, err := m.ScanOnce(ctx); err != nil {
 				m.logger.Debug("hotplug scan warning", slog.String("err", err.Error()))
 			}

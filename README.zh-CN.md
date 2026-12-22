@@ -74,7 +74,7 @@ sudo usermod -aG plugdev "$USER"   # 需要重新登录后生效
 docker compose -f deploy/docker/docker-compose.yml up -d --build
 ```
 
-Compose 配置会透传 USB 设备、使用 host 网络，并将数据保存在 `./data`。容器不依赖宿主机 `pcscd`、`/dev/net/tun` 或 Docker socket。如需设置管理员密码，请在启动前取消注释或添加 Compose 文件中的 `VOWIFIGW_ADMIN_PASSWORD` 环境变量。查看首次启动密码或日志：
+Compose 配置会直接挂载宿主机的 `/dev/bus/usb`，因此容器启动后新插入的读卡器也能被立即识别，无需重启容器。它使用 host 网络，并将数据保存在 `./data`。容器不依赖宿主机 `pcscd`、`/dev/net/tun` 或 Docker socket。如需设置管理员密码，请在启动前取消注释或添加 Compose 文件中的 `VOWIFIGW_ADMIN_PASSWORD` 环境变量。查看首次启动密码或日志：
 
 ```bash
 docker logs vowifigw

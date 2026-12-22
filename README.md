@@ -159,6 +159,15 @@ Environment variables override values in `config.yaml`. Configuration fields not
 
 Initial development and ongoing maintenance have been assisted by **Antigravity** and **DeepSeek Harness**. The project is based on ideas and behavior from [pagecat/vowifi_gateway](https://github.com/pagecat/vowifi_gateway); see that project for the original implementation and background.
 
+## Disclaimer
+
+- This project distributes open-source code solely as a local protocol bridging tool for **technical research, protocol learning, and self-hosted experimentation**, with no centralized service; the authors and contributors cannot know, monitor, or control how third parties use it. **This software is not designed for any unlawful or non-compliant scenario**, and the authors and contributors **explicitly oppose** its use in telecommunications fraud, unauthorized network access, intercepting communications, bulk spam or unsolicited messaging, or any other act that violates applicable laws, regulations, or agreements with carriers or service providers; all resulting legal consequences and liabilities are **borne solely by the responsible party under applicable law**.
+- Use only SIM cards and phone numbers you **lawfully own or are authorized to use**, along with your own valid identities and device identifiers (such as IMEI); any risks from misconfiguring or spoofing identities or device identifiers are solely yours.
+- Built-in SOCKS5 proxy support is intended for intranet environments that can only connect to the internet through a proxy server. Accessing carrier networks with non-certified client software or through a proxy **may violate carrier terms of service or local telecom regulations**; verify compliance before use.
+- The authors and contributors are not liable for any damages arising from the use, deployment, or misuse of this software, including but not limited to **account suspension, service termination, SIM card PIN/PUK lockout, eSIM profile corruption or loss, hardware damage, unexpected carrier charges, toll fraud or information leakage from exposed ports, commercial deployment failures, data loss, or legal liability**.
+- This software is provided "as is" without warranty of any kind, express or implied, and has not been validated for commercial-grade reliability, security, or regulatory compliance (see the [MIT License](LICENSE) for full terms); **commercial use is not prohibited, but anyone deploying it in production or commercial environments assumes all operational failure and legal risks**.
+- **This disclaimer does not modify or restrict the [MIT License](LICENSE)**, nor does it affect any rights granted under the MIT License; the **authors and contributors assume no liability** for any consequences resulting from a user's failure to comply with applicable legal obligations.
+
 ## License
 
 This project is licensed under the [MIT License](LICENSE).

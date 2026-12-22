@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,10 +30,11 @@ type actorSessionState struct {
 type stateTxFunc func(ctx context.Context, sess hal.CardSession, st *actorSessionState) error
 
 type txRequest struct {
-	ctx        context.Context
-	idempotent bool
-	fn         stateTxFunc
-	done       chan error
+	ctx         context.Context
+	idempotent  bool
+	dropSession bool
+	fn          stateTxFunc
+	done        chan error
 }
 
 // ReaderActor owns exclusive access to a single physical smartcard reader slot.
@@ -91,6 +93,15 @@ func isLogicalCardError(err error) bool {
 		errors.Is(err, context.DeadlineExceeded)
 }
 
+// shouldDropSessionOnError reports whether the cached card session is no longer
+// usable and must be discarded so the next transaction reconnects/powers on the card.
+func shouldDropSessionOnError(err error) bool {
+	return errors.Is(err, hal.ErrNoCard) ||
+		errors.Is(err, hal.ErrReaderNotFound) ||
+		errors.Is(err, hal.ErrReaderBusy) ||
+		errors.Is(err, hal.ErrCardIdentityChange)
+}
+
 func sessionEpoch(sess hal.CardSession) uint64 {
 	if rs, ok := sess.(hal.ResettableSession); ok {
 		return rs.Epoch()
@@ -113,6 +124,15 @@ func (a *ReaderActor) loop() {
 		case <-a.stopCh:
 			return
 		case req := <-a.queue:
+			if req.dropSession {
+				if sess != nil {
+					_ = sess.Disconnect()
+					sess = nil
+				}
+				state = actorSessionState{}
+				req.done <- nil
+				continue
+			}
 			if req.ctx.Err() != nil {
 				req.done <- req.ctx.Err()
 				continue
@@ -155,7 +175,15 @@ func (a *ReaderActor) loop() {
 				rs.EndTx()
 			}
 
-			if err != nil && !isLogicalCardError(err) {
+			if err != nil && shouldDropSessionOnError(err) {
+				// Card was removed (or the reader vanished/identity changed): tear down
+				// the stale session so a reinserted card always starts from a fresh power-on.
+				if sess != nil {
+					_ = sess.Disconnect()
+					sess = nil
+				}
+				state = actorSessionState{}
+			} else if err != nil && !isLogicalCardError(err) {
 				state = actorSessionState{}
 				if req.idempotent && req.ctx.Err() == nil {
 					a.logger.Warn("card transport error, resetting card session and retrying once", slog.String("err", err.Error()))
@@ -238,6 +266,33 @@ func (a *ReaderActor) Execute(ctx context.Context, fn TxFunc) error {
 	})
 }
 
+// DropSession closes and forgets any cached card session without stopping the actor.
+// It is used when hardware polling observes that the card was removed or replaced,
+// guaranteeing that the next transaction performs a fresh power-on/ATR probe.
+func (a *ReaderActor) DropSession(ctx context.Context) error {
+	req := txRequest{
+		ctx:         ctx,
+		dropSession: true,
+		done:        make(chan error, 1),
+	}
+	select {
+	case <-a.stopCh:
+		return hal.ErrReaderNotFound
+	case <-ctx.Done():
+		return ctx.Err()
+	case a.queue <- req:
+	}
+
+	select {
+	case <-a.stopCh:
+		return hal.ErrReaderNotFound
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-req.done:
+		return err
+	}
+}
+
 func (a *ReaderActor) Stop() {
 	select {
 	case <-a.stopCh:
@@ -280,6 +335,7 @@ type Event struct {
 // Manager coordinates backends, hotplug discovery, per-reader actors, and ICCID/USB-port SIM resolution.
 type Manager struct {
 	mu           sync.RWMutex
+	scanMu       sync.Mutex
 	backend      hal.Backend
 	logger       *slog.Logger
 	pollInterval time.Duration
@@ -325,6 +381,11 @@ func (m *Manager) emit(ev Event) {
 
 // ScanOnce performs an immediate reader & card presence scan, probing newly inserted cards for ICCID/USIM identity.
 func (m *Manager) ScanOnce(ctx context.Context) ([]hal.SIMIdentity, error) {
+	// Serialize scans so periodic polling, netlink hotplug events and the manual
+	// "scan bus" action cannot race and emit contradictory insert/remove events.
+	m.scanMu.Lock()
+	defer m.scanMu.Unlock()
+
 	descs, err := m.backend.ListReaders(ctx)
 	if err != nil {
 		return nil, err
@@ -388,6 +449,12 @@ func (m *Manager) ScanOnce(ctx context.Context) ([]hal.SIMIdentity, error) {
 			)
 			m.emit(Event{Type: EventCardInserted, ReaderID: d.ID, Identity: id})
 		} else if prev.Present && !d.CardPresent {
+			// Drop the powered card session as soon as removal is observed; otherwise
+			// a subsequent reinsertion would reuse a stale handle / stale ATR state.
+			if derr := act.DropSession(ctx); derr != nil {
+				m.logger.Debug("failed to drop session after card removal",
+					slog.String("slot", d.ID), slog.String("err", derr.Error()))
+			}
 			empty := hal.SIMIdentity{
 				ReaderID:    d.ID,
 				ReaderName:  d.Name,
@@ -399,10 +466,31 @@ func (m *Manager) ScanOnce(ctx context.Context) ([]hal.SIMIdentity, error) {
 			act.setIdentity(empty)
 			m.logger.Warn("SIM card removed", slog.String("slot", d.ID), slog.String("was_iccid", prev.ICCID))
 			m.emit(Event{Type: EventCardRemoved, ReaderID: d.ID, Identity: empty})
+		} else if d.CardPresent && prev.Present && cardATRChanged(prev.ATRHex, d.ATRHex) {
+			// A card was hot-swapped without an observable empty-slot poll. ATR changed,
+			// so reset the session and probe the new card.
+			if derr := act.DropSession(ctx); derr != nil {
+				m.logger.Debug("failed to drop session after card change",
+					slog.String("slot", d.ID), slog.String("err", derr.Error()))
+			}
+			id := m.probeReader(ctx, act, "")
+			m.logger.Info("SIM card changed",
+				slog.String("slot", d.ID),
+				slog.String("iccid", id.ICCID),
+				slog.String("imsi", id.IMSI),
+			)
+			m.emit(Event{Type: EventCardUpdated, ReaderID: d.ID, Identity: id})
 		}
 	}
 
 	return m.Cards(), nil
+}
+
+func cardATRChanged(prevATR, nextATR string) bool {
+	if prevATR == "" || nextATR == "" {
+		return false
+	}
+	return !strings.EqualFold(prevATR, nextATR)
 }
 
 func (m *Manager) probeReader(ctx context.Context, act *ReaderActor, pin string) hal.SIMIdentity {
@@ -441,7 +529,7 @@ func (m *Manager) probeReader(ctx context.Context, act *ReaderActor, pin string)
 			ReaderName:  act.desc.Name,
 			USBPortPath: act.desc.USBPortPath,
 			Backend:     act.desc.Backend,
-			Present:     err != hal.ErrNoCard,
+			Present:     !errors.Is(err, hal.ErrNoCard),
 			Error:       err.Error(),
 		}
 	}

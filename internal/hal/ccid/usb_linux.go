@@ -22,6 +22,7 @@ import "C"
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -441,6 +442,7 @@ type usbCardSession struct {
 	lastOKNano        atomic.Int64
 	epoch             atomic.Uint64
 	cardInactive      atomic.Bool
+	cardPresent       atomic.Bool
 	atrHex            atomic.Value
 	atr               []byte
 	parsed            ParsedATR
@@ -498,31 +500,47 @@ func (s *usbCardSession) nextSeq() uint8 {
 
 func (s *usbCardSession) liveStatus() (bool, string) {
 	if s.inTx.Load() > 0 || !s.mu.TryLock() {
-		return true, s.cachedATRHex()
+		return s.cardPresent.Load(), s.cachedATRHex()
 	}
 	defer s.mu.Unlock()
 	if s.closed || s.handle == nil {
+		s.cardPresent.Store(false)
 		return false, s.cachedATRHex()
 	}
 	if s.info.vid == VendorHSIC && s.info.pid == ProductHSIC {
-		// Never trust GetSlotStatus on HSIC; active session holds card powered
-		return len(s.atr) > 0, s.cachedATRHex()
-	}
-	if last := s.lastOKNano.Load(); last > 0 && time.Now().UnixNano()-last < int64(2*time.Second) {
+		// Never trust GetSlotStatus on HSIC (it always reports "absent"), so probe
+		// the already-powered card with a side-effect-free GET CHALLENGE APDU.
+		// Any response, even an unsupported-command status word, proves presence.
+		if _, _, _, err := s.transmitLocked([]byte{0x00, 0x84, 0x00, 0x00, 0x08}); err != nil {
+			var ccErr *CCIDError
+			if errors.As(err, &ccErr) &&
+				(ccErr.ICCStatus() == ICCStatusPresentActive || ccErr.ICCStatus() == ICCStatusPresentInactive) {
+				// The card answered at the CCID level (active or inactive): still seated.
+				s.cardPresent.Store(true)
+				return true, s.cachedATRHex()
+			}
+			s.cardPresent.Store(false)
+			return false, s.cachedATRHex()
+		}
+		s.cardPresent.Store(true)
 		return true, s.cachedATRHex()
 	}
 	resp, err := s.bulkExchange(BuildHeader(MsgPCtoRDRGetSlotStatus, 0, s.slot, s.nextSeq(), 0, 0, 0), 1500)
 	if err != nil {
+		s.cardPresent.Store(false)
 		return false, s.cachedATRHex()
 	}
 	switch resp.ICCStatus() {
 	case ICCStatusAbsent:
+		s.cardPresent.Store(false)
 		return false, s.cachedATRHex()
 	case ICCStatusPresentInactive:
 		s.cardInactive.Store(true)
+		s.cardPresent.Store(true)
 		return true, s.cachedATRHex()
 	default:
 		s.lastOKNano.Store(time.Now().UnixNano())
+		s.cardPresent.Store(true)
 		return true, s.cachedATRHex()
 	}
 }
@@ -622,6 +640,7 @@ func (s *usbCardSession) powerOnAndInit() error {
 	}
 	s.epoch.Add(1)
 	s.lastOKNano.Store(time.Now().UnixNano())
+	s.cardPresent.Store(true)
 	return nil
 }
 
@@ -693,7 +712,13 @@ func (s *usbCardSession) configureParameters() error {
 func (s *usbCardSession) Transmit(_ context.Context, cmd []byte) ([]byte, byte, byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.transmitLocked(cmd)
+}
+
+// transmitLocked performs an APDU exchange while the caller already holds s.mu.
+func (s *usbCardSession) transmitLocked(cmd []byte) ([]byte, byte, byte, error) {
 	if s.closed || s.handle == nil {
+		s.cardPresent.Store(false)
 		return nil, 0, 0, hal.ErrNoCard
 	}
 	if len(cmd) < 4 {
@@ -786,14 +811,20 @@ func (s *usbCardSession) transmitT0TPDU(apdu []byte) ([]byte, error) {
 func (s *usbCardSession) handleXfrStatus(op string, resp BulkResponse, wasInactive bool) error {
 	if resp.CommandStatus() == CmdStatusOK {
 		s.cardInactive.Store(false)
+		s.cardPresent.Store(true)
 		s.lastOKNano.Store(time.Now().UnixNano())
 		return nil
 	}
 	if resp.ICCStatus() == ICCStatusAbsent && !(s.info.vid == VendorHSIC && s.info.pid == ProductHSIC) {
+		s.cardPresent.Store(false)
 		return hal.ErrNoCard
+	}
+	if resp.ICCStatus() == ICCStatusAbsent {
+		s.cardPresent.Store(false)
 	}
 	if resp.ICCStatus() == ICCStatusPresentInactive {
 		s.cardInactive.Store(true)
+		s.cardPresent.Store(true)
 	}
 	if !s.parsed.HasTA2 && s.parsed.HasTA1 && s.parsed.TA1 != 0x11 {
 		if resp.Error == ErrProcByteConflict || resp.Error == ErrXfrParity || resp.Error == ErrXfrOverrun || (resp.Error == ErrICCMute && !wasInactive) {
@@ -946,6 +977,7 @@ func (s *usbCardSession) closeInternal() error {
 		return nil
 	}
 	s.closed = true
+	s.cardPresent.Store(false)
 	if s.handle != nil {
 		// Power off card cleanly
 		offCmd := BuildHeader(MsgPCtoRDRIccPowerOff, 0, s.slot, s.nextSeq(), 0, 0, 0)

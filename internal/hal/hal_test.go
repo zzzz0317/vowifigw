@@ -105,9 +105,10 @@ func TestT1BlockChainingAndWTX(t *testing.T) {
 
 // mockBackend simulates multiple USB CCID readers & USIM cards to test ReaderActor atomic serialization and ICCID slot-swap tracking!
 type mockBackend struct {
-	mu      sync.Mutex
-	readers []hal.ReaderDescriptor
-	cards   map[string]*mockUSIMCard
+	mu           sync.Mutex
+	readers      []hal.ReaderDescriptor
+	cards        map[string]*mockUSIMCard
+	connectCalls atomic.Int32
 }
 
 type mockUSIMCard struct {
@@ -122,6 +123,7 @@ type mockUSIMCard struct {
 	milenage           *usim.SoftMilenage
 	epoch              atomic.Uint64
 	resetCalls         atomic.Int32
+	disconnectCalls    atomic.Int32
 	verifyWithPINCalls atomic.Int32
 	inTx               atomic.Int32 // detects any illegal concurrent APDU interleaving!
 }
@@ -146,7 +148,7 @@ func (c *mockUSIMCard) getTries() int {
 	return c.tries
 }
 
-func (m *mockBackend) Name() string  { return "mock" }
+func (m *mockBackend) Name() string { return "mock" }
 func (m *mockBackend) Close() error { return nil }
 
 func (m *mockBackend) ListReaders(_ context.Context) ([]hal.ReaderDescriptor, error) {
@@ -160,6 +162,7 @@ func (m *mockBackend) ListReaders(_ context.Context) ([]hal.ReaderDescriptor, er
 func (m *mockBackend) Connect(_ context.Context, readerID string) (hal.CardSession, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.connectCalls.Add(1)
 	c, ok := m.cards[readerID]
 	if !ok || c == nil {
 		return nil, hal.ErrNoCard
@@ -176,11 +179,14 @@ type mockSession struct {
 	pendingResp []byte
 }
 
-func (s *mockSession) ATR() []byte        { return []byte{0x3B, 0x90, 0x95, 0x80} }
-func (s *mockSession) Disconnect() error { return nil }
-func (s *mockSession) Epoch() uint64     { return s.card.epoch.Load() }
-func (s *mockSession) BeginTx()          {}
-func (s *mockSession) EndTx()            {}
+func (s *mockSession) ATR() []byte { return []byte{0x3B, 0x90, 0x95, 0x80} }
+func (s *mockSession) Disconnect() error {
+	s.card.disconnectCalls.Add(1)
+	return nil
+}
+func (s *mockSession) Epoch() uint64 { return s.card.epoch.Load() }
+func (s *mockSession) BeginTx()      {}
+func (s *mockSession) EndTx()        {}
 
 func (s *mockSession) NeedsReset() bool {
 	s.card.mu.Lock()
@@ -599,6 +605,110 @@ func TestCCIDTransportGlitchRecoveryAndPINProtection(t *testing.T) {
 	}
 	if _, verr := usim.VerifyPIN(ctx, sess, "1234", 2); !errors.Is(verr, hal.ErrPINBlocked) {
 		t.Fatalf("expected ErrPINBlocked, got %v", verr)
+	}
+}
+
+func TestScanDetectsCardAndReaderDisconnect(t *testing.T) {
+	card := &mockUSIMCard{
+		iccidHex: "984411006876922972F0",
+		imsiHex:  "082943107596220364",
+		tries:    3,
+	}
+	mb := &mockBackend{
+		readers: []hal.ReaderDescriptor{{
+			ID:          "ccid:9-1:if0:s0",
+			Backend:     "ccid",
+			Name:        "Reader",
+			USBPortPath: "9-1",
+			CardPresent: true,
+		}},
+		cards: map[string]*mockUSIMCard{"ccid:9-1:if0:s0": card},
+	}
+	mgr := halmgr.New(mb, nil, time.Second, 2)
+	defer mgr.Close()
+
+	var eventMu sync.Mutex
+	var events []halmgr.EventType
+	mgr.OnEvent(func(ev halmgr.Event) {
+		eventMu.Lock()
+		events = append(events, ev.Type)
+		eventMu.Unlock()
+	})
+	hasEvent := func(want halmgr.EventType) bool {
+		eventMu.Lock()
+		defer eventMu.Unlock()
+		for _, ev := range events {
+			if ev == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	ctx := context.Background()
+	cards, err := mgr.ScanOnce(ctx)
+	if err != nil || len(cards) != 1 || !cards[0].Present || cards[0].ICCID == "" {
+		t.Fatalf("initial scan failed: err=%v cards=%+v", err, cards)
+	}
+
+	// 1. Card removal must be observed and the cached card session dropped/reconnected
+	// on the next insertion (not reused).
+	mb.mu.Lock()
+	mb.readers[0].CardPresent = false
+	mb.mu.Unlock()
+	cards, err = mgr.ScanOnce(ctx)
+	if err != nil || len(cards) != 1 || cards[0].Present || cards[0].ICCID != "" {
+		t.Fatalf("card removal not reflected: err=%v cards=%+v", err, cards)
+	}
+	if card.disconnectCalls.Load() == 0 {
+		t.Fatalf("stale card session was not disconnected after card removal")
+	}
+	if !hasEvent(halmgr.EventCardRemoved) {
+		t.Fatalf("card_removed event was not emitted")
+	}
+
+	beforeConnects := mb.connectCalls.Load()
+	mb.mu.Lock()
+	mb.readers[0].CardPresent = true
+	mb.mu.Unlock()
+	cards, err = mgr.ScanOnce(ctx)
+	if err != nil || len(cards) != 1 || !cards[0].Present || cards[0].ICCID == "" {
+		t.Fatalf("card reinsertion not probed: err=%v cards=%+v", err, cards)
+	}
+	if mb.connectCalls.Load() <= beforeConnects {
+		t.Fatalf("card reinsertion reused the stale session instead of reconnecting")
+	}
+	if !hasEvent(halmgr.EventCardInserted) {
+		t.Fatalf("card_inserted event was not emitted")
+	}
+
+	// 2. Hot-swapped card with a different ATR (no observable empty-slot poll) must
+	// invalidate the session and re-probe.
+	beforeConnects = mb.connectCalls.Load()
+	mb.mu.Lock()
+	mb.readers[0].ATRHex = "3B909581"
+	mb.mu.Unlock()
+	cards, err = mgr.ScanOnce(ctx)
+	if err != nil || len(cards) != 1 || !cards[0].Present || cards[0].ICCID == "" {
+		t.Fatalf("card ATR change not re-probed: err=%v cards=%+v", err, cards)
+	}
+	if mb.connectCalls.Load() <= beforeConnects {
+		t.Fatalf("card ATR change reused the stale session instead of reconnecting")
+	}
+	if !hasEvent(halmgr.EventCardUpdated) {
+		t.Fatalf("card_updated event was not emitted")
+	}
+
+	// 3. Reader unplug must remove the actor, close its session and report empty cards.
+	mb.mu.Lock()
+	mb.readers = nil
+	mb.mu.Unlock()
+	cards, err = mgr.ScanOnce(ctx)
+	if err != nil || len(cards) != 0 {
+		t.Fatalf("reader removal not reflected: err=%v cards=%+v", err, cards)
+	}
+	if !hasEvent(halmgr.EventReaderRemoved) {
+		t.Fatalf("reader_removed event was not emitted")
 	}
 }
 

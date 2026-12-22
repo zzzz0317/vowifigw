@@ -229,3 +229,17 @@ func TestRTPBridgeIMSSources(t *testing.T) {
 		t.Fatal("IMS DTMF RTP from same peer rejected")
 	}
 }
+
+func TestBuildIMSSDPIncludesPreconditions(t *testing.T) {
+	sdp := BuildIMSSDP(netip.MustParseAddr("2a03:dd00::1"), 37002, 96, false)
+	for _, want := range []string{
+		"a=curr:qos local sendrecv",
+		"a=curr:qos remote none",
+		"a=des:qos mandatory local sendrecv",
+		"a=des:qos optional remote sendrecv",
+	} {
+		if !strings.Contains(sdp, want) {
+			t.Fatalf("SDP offer missing %q:\n%s", want, sdp)
+		}
+	}
+}

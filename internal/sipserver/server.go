@@ -490,7 +490,7 @@ func (s *Server) handleLocalOutboundInvite(peer localSIPPeer, lineCfg config.Lin
 
 	realm := lineCfg.IMSRealm()
 	imsCallID := "call-" + ua.RandomHex(10) + "@" + realm
-	targetURI := fmt.Sprintf("sip:%s@%s", dialNum, realm)
+	targetURI := imsTargetURI(dialNum, realm)
 	imsOffer := media.BuildIMSSDP(lb.IMS.LocalIP(), imsRTPPort, 96, false)
 
 	inv := &ua.Message{
@@ -507,12 +507,16 @@ func (s *Server) handleLocalOutboundInvite(peer localSIPPeer, lineCfg config.Lin
 	inv.SetHeader("Call-ID", imsCallID)
 	inv.SetHeader("CSeq", fmt.Sprintf("%d INVITE", lb.IMS.NextCSeq()))
 	inv.SetHeader("Accept-Contact", `*;+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"`)
+	inv.SetHeader("Allow", "INVITE, ACK, CANCEL, BYE, PRACK, UPDATE, OPTIONS, MESSAGE, NOTIFY")
+	inv.SetHeader("Supported", "100rel, precondition")
+	inv.SetHeader("P-Early-Media", "supported")
 	inv.SetHeader("Content-Type", "application/sdp")
 
 	ctx, cancel := context.WithTimeout(context.Background(), s.cfgMgr.Snapshot().SIP.RingTimeout)
 	defer cancel()
 
-	imsResp, txErr := lb.IMS.SendRequestAndWait(ctx, inv, s.cfgMgr.Snapshot().SIP.RingTimeout)
+	var earlyAnswerSDP []byte
+	imsResp, txErr := lb.IMS.SendInviteAndWait(ctx, inv, s.cfgMgr.Snapshot().SIP.RingTimeout, captureIMSProvisionalSDP(&earlyAnswerSDP))
 	if txErr != nil || imsResp.StatusCode != 200 {
 		_ = lanRTPConn.Close()
 		status := "failed"
@@ -561,13 +565,14 @@ func (s *Server) handleLocalOutboundInvite(peer localSIPPeer, lineCfg config.Lin
 		)
 	}
 
-	imsSDP, serr := media.ParseSDP(string(imsResp.Body))
+	answerSDP := imsAnswerSDP(imsResp, earlyAnswerSDP)
+	imsSDP, serr := media.ParseSDP(string(answerSDP))
 	if serr != nil {
 		s.logger.Warn("failed to parse carrier SDP in outbound 200 OK",
 			slog.String("line_id", lineCfg.ID),
 			slog.String("ims_call_id", imsCallID),
 			slog.String("err", serr.Error()),
-			slog.String("raw_sdp", string(imsResp.Body)),
+			slog.String("raw_sdp", string(answerSDP)),
 		)
 		_ = lanRTPConn.Close()
 		s.writeLocalSIP(peer, ua.BuildResponseFor(req, 502, "Invalid Carrier SDP"))

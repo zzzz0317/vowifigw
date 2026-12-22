@@ -30,7 +30,7 @@ func (s *Server) DialFromBrowser(ctx context.Context, lineID, dialNum string, on
 
 	realm := lb.Line.IMSRealm()
 	callID := "webcall-" + ua.RandomHex(8) + "@" + realm
-	targetURI := fmt.Sprintf("sip:%s@%s", dialNum, realm)
+	targetURI := imsTargetURI(dialNum, realm)
 	offerSDP := media.BuildIMSSDP(lb.IMS.LocalIP(), imsRTPPort, 96, false)
 
 	inv := &ua.Message{
@@ -46,6 +46,9 @@ func (s *Server) DialFromBrowser(ctx context.Context, lineID, dialNum string, on
 	inv.SetHeader("Call-ID", callID)
 	inv.SetHeader("CSeq", fmt.Sprintf("%d INVITE", lb.IMS.NextCSeq()))
 	inv.SetHeader("Accept-Contact", `*;+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"`)
+	inv.SetHeader("Allow", "INVITE, ACK, CANCEL, BYE, PRACK, UPDATE, OPTIONS, MESSAGE, NOTIFY")
+	inv.SetHeader("Supported", "100rel, precondition")
+	inv.SetHeader("P-Early-Media", "supported")
 	inv.SetHeader("Content-Type", "application/sdp")
 
 	callRec, _ := s.db.AddCall(context.Background(), store.CallRecord{
@@ -87,7 +90,8 @@ func (s *Server) DialFromBrowser(ctx context.Context, lineID, dialNum string, on
 		ringCtx, cancel := context.WithTimeout(ctx, s.cfgMgr.Snapshot().SIP.RingTimeout)
 		defer cancel()
 
-		resp, txErr := lb.IMS.SendRequestAndWait(ringCtx, inv, s.cfgMgr.Snapshot().SIP.RingTimeout)
+		var earlyAnswerSDP []byte
+		resp, txErr := lb.IMS.SendInviteAndWait(ringCtx, inv, s.cfgMgr.Snapshot().SIP.RingTimeout, captureIMSProvisionalSDP(&earlyAnswerSDP))
 		if txErr != nil || resp.StatusCode != 200 {
 			bc.Close()
 			s.mu.Lock()
@@ -135,13 +139,14 @@ func (s *Server) DialFromBrowser(ctx context.Context, lineID, dialNum string, on
 			)
 		}
 
-		imsSDP, serr := media.ParseSDP(string(resp.Body))
+		answerSDP := imsAnswerSDP(resp, earlyAnswerSDP)
+		imsSDP, serr := media.ParseSDP(string(answerSDP))
 		if serr != nil {
 			s.logger.Warn("WebUI Softphone failed to parse carrier SDP in outbound 200 OK",
 				slog.String("line_id", lineID),
 				slog.String("call_id", callID),
 				slog.String("err", serr.Error()),
-				slog.String("raw_sdp", string(resp.Body)),
+				slog.String("raw_sdp", string(answerSDP)),
 			)
 			bc.Close()
 			if onEnded != nil {

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1304,6 +1305,175 @@ func (c *Client) SendRequestAndWait(ctx context.Context, req *Message, timeout t
 			return resp, nil
 		}
 	}
+}
+
+// SendInviteAndWait transmits an outbound INVITE on the protected P-CSCF stream,
+// acknowledges reliable provisional responses (RFC 3262) with PRACK, and awaits
+// the final response. Regular requests such as REGISTER/SMS keep using
+// SendRequestAndWait and do not need this extra provisional handling.
+// onProvisional, when non-nil, is invoked for every provisional response
+// (including reliable ones) before PRACK processing; callers use it to retain
+// an SDP answer carried by an early 183/180 when the final 200 has no body.
+func (c *Client) SendInviteAndWait(ctx context.Context, req *Message, timeout time.Duration, onProvisional func(*Message)) (*Message, error) {
+	inviteCSeq, method := req.CSeq()
+	if method != "INVITE" {
+		return nil, fmt.Errorf("ims: SendInviteAndWait requires INVITE, got %q", method)
+	}
+	txKey := req.CallID() + "|" + method
+	respCh := make(chan *Message, 8)
+
+	c.mu.Lock()
+	c.pendingTx[txKey] = respCh
+	c.mu.Unlock()
+
+	defer func() {
+		c.mu.Lock()
+		delete(c.pendingTx, txKey)
+		c.mu.Unlock()
+	}()
+
+	if err := c.WriteProtected(req); err != nil {
+		return nil, err
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	var lastRSeq uint32
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-c.stopCh:
+			return nil, fmt.Errorf("ims client closed")
+		case <-timer.C:
+			args := append([]any{
+				slog.String("method", method),
+				slog.String("call_id", req.CallID()),
+				slog.String("cseq", req.Header("CSeq")),
+				slog.Duration("timeout", timeout),
+			}, c.secStatsAttrs()...)
+			c.logger.Warn("IMS SIP transaction timed out waiting for final response", args...)
+			return nil, fmt.Errorf("sip %s timed out waiting for P-CSCF response", method)
+		case resp := <-respCh:
+			if resp.StatusCode >= 100 && resp.StatusCode < 200 {
+				if onProvisional != nil {
+					onProvisional(resp)
+				}
+				rseqText := strings.TrimSpace(resp.Header("RSeq"))
+				c.logger.Debug("IMS SIP provisional response",
+					slog.String("method", method),
+					slog.Int("status", resp.StatusCode),
+					slog.String("reason", resp.Reason),
+					slog.String("call_id", req.CallID()),
+					slog.String("require", resp.Header("Require")),
+					slog.String("rseq", rseqText),
+				)
+				if rseqText == "" {
+					continue
+				}
+				rseq64, perr := strconv.ParseUint(rseqText, 10, 32)
+				if perr != nil {
+					c.logger.Warn("ignoring reliable IMS provisional response with invalid RSeq",
+						slog.String("call_id", req.CallID()),
+						slog.String("rseq", rseqText),
+					)
+					continue
+				}
+				rseq := uint32(rseq64)
+				if rseq <= lastRSeq {
+					continue // retransmission of a reliable provisional we already PRACKed
+				}
+				prack, berr := buildPRACKRequest(req, resp, inviteCSeq, c.NextCSeq())
+				if berr != nil {
+					c.logger.Warn("failed to build IMS PRACK",
+						slog.String("call_id", req.CallID()),
+						slog.Int("status", resp.StatusCode),
+						slog.String("err", berr.Error()),
+					)
+					continue
+				}
+				c.DecorateInDialogRequest(prack, ExtractDialogRouteSet(resp, true), true)
+				if werr := c.WriteProtected(prack); werr != nil {
+					c.logger.Warn("failed to send IMS PRACK",
+						slog.String("call_id", req.CallID()),
+						slog.Int("status", resp.StatusCode),
+						slog.String("err", werr.Error()),
+					)
+					continue
+				}
+				lastRSeq = rseq
+				c.logger.Debug("sent IMS PRACK for reliable provisional response",
+					slog.String("call_id", req.CallID()),
+					slog.Int("status", resp.StatusCode),
+					slog.String("rseq", rseqText),
+					slog.String("rack", prack.Header("RAck")),
+				)
+				continue
+			}
+			return resp, nil
+		}
+	}
+}
+
+// buildPRACKRequest constructs the PRACK for a reliable provisional response
+// (RFC 3262). The caller decorates it with the dialog route set before sending.
+func buildPRACKRequest(inv, prov *Message, inviteCSeq, prackCSeq uint32) (*Message, error) {
+	if inv == nil || prov == nil {
+		return nil, fmt.Errorf("ims: nil INVITE or provisional response")
+	}
+	rseq := strings.TrimSpace(prov.Header("RSeq"))
+	if rseq == "" {
+		return nil, fmt.Errorf("ims: provisional response has no RSeq")
+	}
+	if _, err := strconv.ParseUint(rseq, 10, 32); err != nil {
+		return nil, fmt.Errorf("ims: invalid RSeq %q", rseq)
+	}
+	target := firstContactURI(prov)
+	if target == "" {
+		target = inv.RequestURI
+	}
+	to := prov.Header("To")
+	if strings.TrimSpace(to) == "" {
+		to = inv.Header("To")
+	}
+	prack := &Message{
+		Method:     "PRACK",
+		RequestURI: target,
+	}
+	prack.SetHeader("From", inv.Header("From"))
+	prack.SetHeader("To", to)
+	prack.SetHeader("Call-ID", inv.CallID())
+	prack.SetHeader("CSeq", fmt.Sprintf("%d PRACK", prackCSeq))
+	prack.SetHeader("RAck", fmt.Sprintf("%s %d INVITE", rseq, inviteCSeq))
+	return prack, nil
+}
+
+// firstContactURI returns the first bare Contact URI from a SIP message.
+func firstContactURI(msg *Message) string {
+	if msg == nil {
+		return ""
+	}
+	for _, raw := range msg.HeaderValues("Contact") {
+		for _, item := range splitHeaderContacts(raw) {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			if left := strings.IndexByte(item, '<'); left >= 0 {
+				if right := strings.IndexByte(item[left+1:], '>'); right >= 0 {
+					return strings.TrimSpace(item[left+1 : left+1+right])
+				}
+			}
+			if semi := strings.IndexByte(item, ';'); semi >= 0 {
+				item = item[:semi]
+			}
+			if item = strings.TrimSpace(item); item != "" {
+				return item
+			}
+		}
+	}
+	return ""
 }
 
 func (c *Client) acceptInboundLoop(ln net.Listener) {

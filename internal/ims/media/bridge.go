@@ -487,6 +487,13 @@ func BuildIMSSDP(localIP netip.Addr, rtpPort uint16, amrPT uint8, octetAligned b
 	fmt.Fprintf(&b, "a=ptime:20\r\n")
 	fmt.Fprintf(&b, "a=maxptime:240\r\n")
 	fmt.Fprintf(&b, "a=sendrecv\r\n")
+	// Offer 3GPP resource-reservation preconditions. Real VoWiFi UEs include
+	// these for calls that break out to the CS/PSTN network; carriers such as
+	// O2 UK otherwise terminate the INVITE before early media is established.
+	fmt.Fprintf(&b, "a=curr:qos local sendrecv\r\n")
+	fmt.Fprintf(&b, "a=curr:qos remote none\r\n")
+	fmt.Fprintf(&b, "a=des:qos mandatory local sendrecv\r\n")
+	fmt.Fprintf(&b, "a=des:qos optional remote sendrecv\r\n")
 	return b.String()
 }
 

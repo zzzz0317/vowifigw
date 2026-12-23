@@ -4,6 +4,8 @@
 
 VoWiFiGW 是一个可自托管的多 SIM 卡 **VoWiFi（Voice & SMS over Wi-Fi）→ SIP** 网关。它将一个或多个 USB 智能卡读卡器及 SIM 卡接入本地 SIP 客户端，并提供浏览器管理控制台。本项目参考 [pagecat/vowifi_gateway](https://github.com/pagecat/vowifi_gateway) 开发，使用 Go 重新实现。
 
+![VoWiFiGW 管理控制台主界面](screenshots/main-zh.png)
+
 ## 功能简介
 
 - **多卡 VoWiFi**：支持多张 SIM 卡并发上线，每张卡可独立启停、重连并查看状态。

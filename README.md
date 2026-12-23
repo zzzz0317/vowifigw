@@ -4,6 +4,8 @@
 
 VoWiFiGW is a self-hosted, multi-SIM **VoWiFi (Voice & SMS over Wi-Fi) → SIP** gateway. It bridges one or more USB smart-card readers and SIM cards to local SIP clients and provides a browser-based management console. The project is developed with reference to [pagecat/vowifi_gateway](https://github.com/pagecat/vowifi_gateway), but is a clean-room rewrite in Go.
 
+![VoWiFiGW web management console overview](screenshots/main.png)
+
 ## Features
 
 - **Multi-SIM VoWiFi**: Attach several SIM cards concurrently, with independent start/stop/reconnect and per-line status.

@@ -43,28 +43,44 @@ sudo apt-get update && sudo apt-get install -y \
   libusb-1.0-0-dev libpcsclite-dev libopencore-amrnb-dev
 ```
 
-编译前端和单一可执行文件：
+安装前端依赖：
 
 ```bash
 cd web && npm install && cd ..
-make all
 ```
 
-配置普通用户访问 USB 读卡器的权限：
+#### 安装为 systemd 服务（推荐）
+
+该命令会自动编译前端和程序，安装可执行文件、配置、udev 规则和 systemd 单元，并创建、启用 `vowifigw` 服务：
 
 ```bash
-sudo cp deploy/udev/99-vowifigw-ccid.rules /etc/udev/rules.d/
-sudo udevadm control --reload-rules && sudo udevadm trigger
-sudo usermod -aG plugdev "$USER"   # 需要重新登录后生效
+sudo make install-systemd
 ```
 
-启动网关。如果配置文件不存在，首次启动会自动生成默认配置：
+服务以 `vowifigw` 用户运行，并通过已安装的 udev 规则访问 USB 读卡器，因此当前登录用户无需加入 `plugdev` 组。安装完成后访问 `https://<服务器IP>:8443`；未提供管理员密码时，可在首次启动日志中查看随机生成的密码：
+
+```bash
+sudo journalctl -u vowifigw -n 50
+```
+
+#### 手动运行
+
+如果不想使用 systemd，可以自行编译并配置当前用户的读卡器权限：
+
+```bash
+make all
+sudo cp deploy/udev/99-vowifigw-ccid.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules && sudo udevadm trigger
+sudo usermod -aG plugdev "$USER"   # 重新登录后生效
+```
+
+重新登录后启动网关（配置文件不存在时会自动生成默认配置）：
 
 ```bash
 ./bin/vowifigw -config ./data/config.yaml
 ```
 
-浏览器访问 `https://<服务器IP>:8443`。未配置证书时会自动生成自签名 TLS 证书。如果未提供管理员密码，程序会在首次启动时随机生成一次并打印在启动日志中。
+浏览器访问 `https://<服务器IP>:8443`。未配置证书时会自动生成自签名 TLS 证书。未提供管理员密码时，程序会在首次启动时随机生成一次并打印在启动日志中。
 
 ### 方式二：Docker Compose 安装
 
@@ -94,14 +110,6 @@ make clean          # 清理编译产物
 ```
 
 `make backend` 会通过 CGO 使用读卡器与 AMR 编解码相关的系统库。在全新检出中，安装前端和系统依赖后直接执行 `make all` 即可完成完整编译。
-
-安装 systemd 服务：
-
-```bash
-sudo make install-systemd
-```
-
-该命令会安装程序、配置、udev 规则和 systemd 单元，并启用服务。
 
 ## 诊断方式
 

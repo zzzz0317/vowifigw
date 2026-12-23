@@ -43,22 +43,38 @@ sudo apt-get update && sudo apt-get install -y \
   libusb-1.0-0-dev libpcsclite-dev libopencore-amrnb-dev
 ```
 
-Build the web UI and the single binary:
+Install the frontend dependencies:
 
 ```bash
 cd web && npm install && cd ..
-make all
 ```
 
-Allow a non-root user to access USB readers:
+#### Install as a systemd service (recommended)
+
+This command builds the web UI and binary, installs the binary, configuration, udev rule, and unit file, and creates and enables the `vowifigw` service:
 
 ```bash
+sudo make install-systemd
+```
+
+The service runs as the `vowifigw` user and accesses USB readers through the installed udev rule, so your current user does not need to be added to the `plugdev` group. After installation, open `https://<host-ip>:8443`; if no administrator password is supplied, the random password printed at first startup can be found in the service log:
+
+```bash
+sudo journalctl -u vowifigw -n 50
+```
+
+#### Run manually
+
+If you prefer not to use systemd, build the project yourself and grant your current user access to the USB readers:
+
+```bash
+make all
 sudo cp deploy/udev/99-vowifigw-ccid.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules && sudo udevadm trigger
 sudo usermod -aG plugdev "$USER"   # log out and back in for this to take effect
 ```
 
-Start the gateway. If the configuration file does not exist, a default one is generated on first start:
+After logging back in, start the gateway (a default configuration is generated on first start if none exists):
 
 ```bash
 ./bin/vowifigw -config ./data/config.yaml
@@ -94,14 +110,6 @@ make clean          # Remove build artifacts
 ```
 
 `make backend` uses CGO for the userspace reader and AMR codec dependencies. For a complete build from a clean checkout, use `make all` after installing the frontend and system dependencies.
-
-A systemd service can be installed with:
-
-```bash
-sudo make install-systemd
-```
-
-This installs the binary, configuration, udev rule, and unit file, then enables the service.
 
 ## Diagnostics
 

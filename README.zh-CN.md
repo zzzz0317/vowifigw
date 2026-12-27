@@ -32,26 +32,44 @@ VoWiFiGW 是一个可自托管的多 SIM 卡 **VoWiFi（Voice & SMS over Wi-Fi�
 ### 运行要求
 
 - 主要支持 Ubuntu 26.04 LTS。
-- 本地编译需要 Go 1.27+ 和 Node.js 22+。
+- 推荐安装方式需要 Docker 和 Docker Compose（本地编译需要 Go 1.27+ 和 Node.js 22+）。
 - 需要 USB CCID 读卡器，以及一张已由运营商开通 VoWiFi 服务的 SIM 卡。
 
-### 方式一：本地安装
+### 方式一：Docker Compose 安装（推荐）
+
+在仓库根目录执行：
+
+```bash
+docker compose -f deploy/docker/docker-compose.yml up -d --build
+```
+
+Compose 配置会直接挂载宿主机的 `/dev/bus/usb`，因此容器启动后新插入的读卡器也能被立即识别，无需重启容器。它使用 host 网络，并将数据保存在 `./data`。容器不依赖宿主机 `pcscd`、`/dev/net/tun` 或 Docker socket。如需设置管理员密码，请在启动前取消注释或添加 Compose 文件中的 `VOWIFIGW_ADMIN_PASSWORD` 环境变量。查看首次启动密码或日志：
+
+```bash
+docker logs vowifigw
+```
+
+然后打开 `https://<服务器IP>:8443`。
+
+### 方式二：本地安装
 
 安装编译和运行依赖（无需安装 `pcscd`）：
 
 ```bash
 sudo apt-get update && sudo apt-get install -y \
-  golang-go npm sqlite3 pkg-config gcc make \
+  git golang-go npm sqlite3 pkg-config gcc make \
   libusb-1.0-0-dev libpcsclite-dev libopencore-amrnb-dev
 ```
 
-安装前端依赖：
+克隆仓库并安装前端依赖：
 
 ```bash
+git clone https://github.com/zzzz0317/vowifigw.git
+cd vowifigw
 cd web && npm install && cd ..
 ```
 
-#### 安装为 systemd 服务（推荐）
+#### 安装为 systemd 服务
 
 该命令会自动编译前端和程序，安装可执行文件、配置、udev 规则和 systemd 单元，并创建、启用 `vowifigw` 服务：
 
@@ -83,22 +101,6 @@ sudo usermod -aG plugdev "$USER"   # 重新登录后生效
 ```
 
 浏览器访问 `https://<服务器IP>:8443`。未配置证书时会自动生成自签名 TLS 证书。未提供管理员密码时，程序会在首次启动时随机生成一次并打印在启动日志中。
-
-### 方式二：Docker Compose 安装
-
-在仓库根目录执行：
-
-```bash
-docker compose -f deploy/docker/docker-compose.yml up -d --build
-```
-
-Compose 配置会直接挂载宿主机的 `/dev/bus/usb`，因此容器启动后新插入的读卡器也能被立即识别，无需重启容器。它使用 host 网络，并将数据保存在 `./data`。容器不依赖宿主机 `pcscd`、`/dev/net/tun` 或 Docker socket。如需设置管理员密码，请在启动前取消注释或添加 Compose 文件中的 `VOWIFIGW_ADMIN_PASSWORD` 环境变量。查看首次启动密码或日志：
-
-```bash
-docker logs vowifigw
-```
-
-然后打开 `https://<服务器IP>:8443`。
 
 ## 编译方式
 

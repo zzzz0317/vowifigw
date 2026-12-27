@@ -32,26 +32,44 @@ Compared with the original container-per-SIM design, VoWiFiGW ships as a **singl
 ### Prerequisites
 
 - Ubuntu 26.04 LTS is the primary supported target.
-- Go 1.27+ and Node.js 22+ for local builds.
+- Docker and Docker Compose for the recommended container deployment (or Go 1.27+ and Node.js 22+ for local builds).
 - A USB CCID smart-card reader and a SIM card with VoWiFi service enabled by the carrier.
 
-### Option 1: Local installation
+### Option 1: Docker Compose (recommended)
+
+From the repository root:
+
+```bash
+docker compose -f deploy/docker/docker-compose.yml up -d --build
+```
+
+The Compose file bind-mounts the live host USB bus (`/dev/bus/usb`), so readers plugged in after the container starts are detected without restarting it. It uses host networking and stores data in `./data`. The container does not require host `pcscd`, `/dev/net/tun`, or the Docker socket. To set an administrator password, uncomment or add `VOWIFIGW_ADMIN_PASSWORD` under `environment` in the Compose file before starting. Check the initial password or logs with:
+
+```bash
+docker logs vowifigw
+```
+
+Then open `https://<host-ip>:8443`.
+
+### Option 2: Local installation
 
 Install build and runtime dependencies (no `pcscd` needed):
 
 ```bash
 sudo apt-get update && sudo apt-get install -y \
-  golang-go npm sqlite3 pkg-config gcc make \
+  git golang-go npm sqlite3 pkg-config gcc make \
   libusb-1.0-0-dev libpcsclite-dev libopencore-amrnb-dev
 ```
 
-Install the frontend dependencies:
+Clone the repository and install the frontend dependencies:
 
 ```bash
+git clone https://github.com/zzzz0317/vowifigw.git
+cd vowifigw
 cd web && npm install && cd ..
 ```
 
-#### Install as a systemd service (recommended)
+#### Install as a systemd service
 
 This command builds the web UI and binary, installs the binary, configuration, udev rule, and unit file, and creates and enables the `vowifigw` service:
 
@@ -83,22 +101,6 @@ After logging back in, start the gateway (a default configuration is generated o
 ```
 
 Open `https://<host-ip>:8443`. A self-signed TLS certificate is generated automatically when no certificate is configured. If no administrator password is supplied, a random one is printed once in the startup log.
-
-### Option 2: Docker Compose
-
-From the repository root:
-
-```bash
-docker compose -f deploy/docker/docker-compose.yml up -d --build
-```
-
-The Compose file bind-mounts the live host USB bus (`/dev/bus/usb`), so readers plugged in after the container starts are detected without restarting it. It uses host networking and stores data in `./data`. The container does not require host `pcscd`, `/dev/net/tun`, or the Docker socket. To set an administrator password, uncomment or add `VOWIFIGW_ADMIN_PASSWORD` under `environment` in the Compose file before starting. Check the initial password or logs with:
-
-```bash
-docker logs vowifigw
-```
-
-Then open `https://<host-ip>:8443`.
 
 ## Building
 

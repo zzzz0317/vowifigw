@@ -57,13 +57,15 @@ docker logs vowifigw
 
 ```bash
 sudo apt-get update && sudo apt-get install -y \
-  golang-go npm sqlite3 pkg-config gcc make \
+  git golang-go npm sqlite3 pkg-config gcc make \
   libusb-1.0-0-dev libpcsclite-dev libopencore-amrnb-dev
 ```
 
-安装前端依赖：
+克隆仓库并安装前端依赖：
 
 ```bash
+git clone https://github.com/zzzz0317/vowifigw.git
+cd vowifigw
 cd web && npm install && cd ..
 ```
 

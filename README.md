@@ -57,13 +57,15 @@ Install build and runtime dependencies (no `pcscd` needed):
 
 ```bash
 sudo apt-get update && sudo apt-get install -y \
-  golang-go npm sqlite3 pkg-config gcc make \
+  git golang-go npm sqlite3 pkg-config gcc make \
   libusb-1.0-0-dev libpcsclite-dev libopencore-amrnb-dev
 ```
 
-Install the frontend dependencies:
+Clone the repository and install the frontend dependencies:
 
 ```bash
+git clone https://github.com/zzzz0317/vowifigw.git
+cd vowifigw
 cd web && npm install && cd ..
 ```
 

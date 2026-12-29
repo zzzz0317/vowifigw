@@ -85,6 +85,13 @@ sudo make install-systemd
 sudo journalctl -u vowifigw -n 50
 ```
 
+如需在 systemd 服务中使用 [`lpac`](https://github.com/estkme-group/lpac/releases)，请先确保系统已安装 `curl` 以提供 `libcurl.so.4`（`sudo apt-get install -y curl`），再将 `lpac` 放到以下任一自动识别位置（无需重启服务）：
+
+- **系统 `PATH` 目录（推荐）**：执行 `sudo install -m 0755 ./lpac /usr/local/bin/lpac`（或安装官方 `.deb` 包至 `/usr/bin/lpac`），受 `ProtectSystem=strict` 只读保护。
+- **服务数据目录**（优先级高于 `PATH`）：执行 `sudo install -D -m 0755 -o vowifigw -g plugdev ./lpac /var/lib/vowifigw/lpac/lpac`。
+
+请勿将 `lpac` 放在 `/home` 或 `/root` 下（即使在 `/etc/vowifigw/config.yaml` 中配置 `hal.esim.lpac_bin` 也无法访问），因为 `vowifigw.service` 以 `vowifigw` 用户运行并启用了 `ProtectHome=yes`。
+
 #### 手动运行
 
 如果不想使用 systemd，可以自行编译并配置当前用户的读卡器权限：
@@ -103,6 +110,8 @@ sudo usermod -aG plugdev "$USER"   # 重新登录后生效
 ```
 
 浏览器访问 `https://<服务器IP>:8443`。未配置证书时会自动生成自签名 TLS 证书。未提供管理员密码时，程序会在首次启动时随机生成一次并打印在启动日志中。
+
+手动运行时如需使用 `lpac`，请确保已安装 `curl`，并将 `lpac` 安装到系统 `PATH`（如 `/usr/local/bin/lpac`）或放到 `./data/lpac/lpac`（`chmod +x ./data/lpac/lpac`）。
 
 ## 编译方式
 

@@ -85,6 +85,13 @@ The service runs as the `vowifigw` user and accesses USB readers through the ins
 sudo journalctl -u vowifigw -n 50
 ```
 
+To enable local [`lpac`](https://github.com/estkme-group/lpac/releases) integration under systemd, make sure `curl` (`libcurl.so.4`) is installed (`sudo apt-get install -y curl`) and install `lpac` to one of the auto-detected locations (no service restart required):
+
+- **System `PATH` (recommended)**: `sudo install -m 0755 ./lpac /usr/local/bin/lpac` (or `/usr/bin/lpac` via the upstream `.deb` package), read-only protected by `ProtectSystem=strict`.
+- **Service data directory** (takes precedence over `PATH`): `sudo install -D -m 0755 -o vowifigw -g plugdev ./lpac /var/lib/vowifigw/lpac/lpac`.
+
+Do not place `lpac` under `/home` or `/root` (even via `hal.esim.lpac_bin` in `/etc/vowifigw/config.yaml`), as `vowifigw.service` runs as the `vowifigw` user with `ProtectHome=yes`.
+
 #### Run manually
 
 If you prefer not to use systemd, build the project yourself and grant your current user access to the USB readers:
@@ -103,6 +110,8 @@ After logging back in, start the gateway (a default configuration is generated o
 ```
 
 Open `https://<host-ip>:8443`. A self-signed TLS certificate is generated automatically when no certificate is configured. If no administrator password is supplied, a random one is printed once in the startup log.
+
+To enable local `lpac` integration when running manually, install `lpac` in `PATH` (such as `/usr/local/bin/lpac`) or place it at `./data/lpac/lpac` (`chmod +x ./data/lpac/lpac`), and ensure `curl` is installed.
 
 ## Building
 

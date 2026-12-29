@@ -722,7 +722,11 @@ func (m *Manager) ListStatuses() []LineStatus {
 	out := make([]LineStatus, 0, len(snap.Lines))
 	for _, l := range snap.Lines {
 		if w, ok := m.workers[l.ID]; ok {
-			out = append(out, w.Status())
+			st := w.Status()
+			if l.Name != "" {
+				st.Name = l.Name
+			}
+			out = append(out, st)
 		} else {
 			out = append(out, LineStatus{
 				LineID:      l.ID,
@@ -787,6 +791,9 @@ func (m *Manager) handleHALEvent(ev halmgr.Event) {
 				item.status.Phase != PhasePINProblem &&
 				item.status.ReasonCode != "card_mismatch" &&
 				item.status.ReasonCode != "proxy_config_error" {
+				if line, ok := m.cfgMgr.GetLine(item.status.LineID); !ok || !line.Enabled {
+					continue
+				}
 				item.worker.Start(m.baseCtx)
 			}
 		}

@@ -199,11 +199,13 @@ export const Overview: React.FC = () => {
         setSaving(false);
         return;
       }
+      const shouldAutoStart = !current.id || current.enabled !== false;
       await apiFetch('/api/lines', {
         method: 'POST',
         body: JSON.stringify({
           ...current,
-          auto_start: true,
+          enabled: shouldAutoStart,
+          auto_start: shouldAutoStart,
           socks5_password: socks5Password,
           clear_socks5_password: clearSocks5Password,
         }),
@@ -930,7 +932,13 @@ export const Overview: React.FC = () => {
                 disabled={saving}
                 className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white"
               >
-                {saving ? t('overview.modal.saving') : t('overview.modal.saveActivate')}
+                {saving
+                  ? editing.id && editing.enabled === false
+                    ? t('overview.modal.savingOnly')
+                    : t('overview.modal.saving')
+                  : editing.id && editing.enabled === false
+                    ? t('overview.modal.saveOnly')
+                    : t('overview.modal.saveActivate')}
               </button>
             </div>
           </form>

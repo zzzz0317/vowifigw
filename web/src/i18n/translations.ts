@@ -261,6 +261,8 @@ const en: Record<string, string> = {
   'overview.modal.epdgIpResult': 'ePDG IP: {ips}',
   'overview.modal.saving': 'Saving and starting...',
   'overview.modal.saveActivate': 'Save & activate VoWiFi',
+  'overview.modal.savingOnly': 'Saving...',
+  'overview.modal.saveOnly': 'Save configuration',
 
   // Settings
   'settings.loading': 'Loading configuration...',
@@ -620,6 +622,8 @@ const zhCN: Record<string, string> = {
   'overview.modal.epdgIpResult': 'ePDG IP: {ips}',
   'overview.modal.saving': '正在保存并启动...',
   'overview.modal.saveActivate': '保存并激活 VoWiFi',
+  'overview.modal.savingOnly': '正在保存...',
+  'overview.modal.saveOnly': '保存配置',
 
   // Settings
   'settings.loading': '正在加载配置...',

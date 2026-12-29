@@ -253,8 +253,14 @@ func (s *Server) handleUpsertLine(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if body.AutoStart && saved.Enabled {
-		_ = s.supMgr.StartLine(saved.ID)
+	if !saved.Enabled {
+		if s.supMgr != nil {
+			_ = s.supMgr.StopLine(saved.ID)
+		}
+	} else if body.AutoStart {
+		if s.supMgr != nil {
+			_ = s.supMgr.StartLine(saved.ID)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "line": saved})
 }
@@ -268,16 +274,38 @@ func (s *Server) handleDeleteLine(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStartLine(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if err := s.supMgr.StartLine(id); err != nil {
-		writeErr(w, http.StatusNotFound, err.Error())
+	_, found, err := s.cfgMgr.SetLineEnabled(id, true)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if !found {
+		writeErr(w, http.StatusNotFound, fmt.Sprintf("line %s not found", id))
+		return
+	}
+	if s.supMgr != nil {
+		if err := s.supMgr.StartLine(id); err != nil {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleStopLine(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	_ = s.supMgr.StopLine(id)
+	_, found, err := s.cfgMgr.SetLineEnabled(id, false)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !found {
+		writeErr(w, http.StatusNotFound, fmt.Sprintf("line %s not found", id))
+		return
+	}
+	if s.supMgr != nil {
+		_ = s.supMgr.StopLine(id)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

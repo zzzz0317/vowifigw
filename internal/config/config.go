@@ -958,6 +958,29 @@ func (m *Manager) DeleteLine(id string) bool {
 	return true
 }
 
+// SetLineEnabled updates a line's Enabled flag and persists the configuration to disk.
+// It returns (updatedLine, found, saveErr).
+func (m *Manager) SetLineEnabled(id string, enabled bool) (LineConfig, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	idx := m.findLineIdxLocked(id)
+	if idx < 0 {
+		return LineConfig{}, false, nil
+	}
+	prev := m.cfg.Lines[idx].Enabled
+	if prev != enabled {
+		m.cfg.Lines[idx].Enabled = enabled
+		if err := m.saveLocked(); err != nil {
+			m.cfg.Lines[idx].Enabled = prev
+			return LineConfig{}, true, err
+		}
+	}
+	l := m.cfg.Lines[idx]
+	l.HasPIN = l.PIN != ""
+	l.SOCKS5.HasPassword = l.SOCKS5.Password != ""
+	return l, true, nil
+}
+
 // GetLine retrieves a line by ID (including its internal PIN).
 func (m *Manager) GetLine(id string) (LineConfig, bool) {
 	m.mu.RLock()

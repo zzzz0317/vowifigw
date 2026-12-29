@@ -17,10 +17,140 @@ const DEFAULT_SOCKS5: SOCKS5Config = {
   ip_family: 'prefer_ipv4',
 };
 
+const MASKED_SECRET = '****************';
+
+const ACTION_BTN_CLS =
+  'inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-medium text-slate-200 transition disabled:opacity-40 disabled:pointer-events-none';
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below for non-HTTPS contexts
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+interface SecretTokenInputProps {
+  id: string;
+  label: string;
+  value: string;
+  placeholder: string;
+  generateLabel: string;
+  copyLabel: string;
+  copiedLabel: string;
+  error?: string;
+  onChange: (nextValue: string) => void;
+  onFocusChange?: (focused: boolean) => void;
+}
+
+const SecretTokenInput: React.FC<SecretTokenInputProps> = ({
+  id,
+  label,
+  value,
+  placeholder,
+  generateLabel,
+  copyLabel,
+  copiedLabel,
+  error,
+  onChange,
+  onFocusChange,
+}) => {
+  const [focused, setFocused] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  const handleGenerate = () => {
+    try {
+      onChange(generateRandomRSSToken());
+    } catch {
+      // Ignore if browser crypto API is unavailable
+    }
+  };
+
+  const handleCopy = async () => {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    if (await copyTextToClipboard(trimmed)) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    }
+  };
+
+  return (
+    <div>
+      <div className="flex items-center justify-between gap-2 mb-1">
+        <label className="text-slate-400" htmlFor={id}>
+          {label}
+        </label>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button type="button" onClick={handleGenerate} className={ACTION_BTN_CLS}>
+            <RefreshCw className="w-3 h-3" />
+            {generateLabel}
+          </button>
+          <button
+            type="button"
+            disabled={!value.trim()}
+            onClick={handleCopy}
+            className={ACTION_BTN_CLS}
+          >
+            {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+            {copied ? copiedLabel : copyLabel}
+          </button>
+        </div>
+      </div>
+      <input
+        id={id}
+        type="text"
+        value={focused ? value : value.length > 0 ? MASKED_SECRET : ''}
+        onFocus={() => {
+          setFocused(true);
+          onFocusChange?.(true);
+        }}
+        onBlur={() => {
+          setFocused(false);
+          onFocusChange?.(false);
+        }}
+        onChange={(e) => {
+          if (focused) onChange(e.target.value);
+        }}
+        autoComplete="off"
+        autoCorrect="off"
+        autoCapitalize="off"
+        spellCheck={false}
+        placeholder={placeholder}
+        className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
+      />
+      {error && <p className="text-[11px] text-rose-400 mt-1">{error}</p>}
+    </div>
+  );
+};
+
 const normalizeSettingsPayload = (next: any) => {
   next.epdg = next.epdg || {};
   next.epdg.socks5 = { ...DEFAULT_SOCKS5, ...(next.epdg.socks5 || {}) };
   next.notifications = next.notifications || {};
+  next.notifications.webhook = {
+    enabled: false,
+    url: '',
+    secret: '',
+    ...(next.notifications.webhook || {}),
+  };
   next.notifications.sms_api = {
     enabled: false,
     token: '',
@@ -65,8 +195,11 @@ export const SettingsView: React.FC = () => {
   const [credentialMsg, setCredentialMsg] = useState('');
   const [socks5Password, setSocks5Password] = useState('');
   const [clearSocks5Password, setClearSocks5Password] = useState(false);
-  const [webhookSecret, setWebhookSecret] = useState('');
-  const [clearWebhookSecret, setClearWebhookSecret] = useState(false);
+  const [savedWebhook, setSavedWebhook] = useState<{ enabled: boolean; url: string; secret: string }>({
+    enabled: false,
+    url: '',
+    secret: '',
+  });
   const [botToken, setBotToken] = useState('');
   const [clearBotToken, setClearBotToken] = useState(false);
   const [telegramProxyPassword, setTelegramProxyPassword] = useState('');
@@ -76,9 +209,9 @@ export const SettingsView: React.FC = () => {
   const [savedRSS, setSavedRSS] = useState<{ enabled: boolean; token: string }>({ enabled: false, token: '' });
   const [rssErr, setRssErr] = useState('');
   const [rssCopied, setRssCopied] = useState(false);
+  const [rssTokenFocused, setRssTokenFocused] = useState(false);
   const [savedSMSAPI, setSavedSMSAPI] = useState<{ enabled: boolean; token: string }>({ enabled: false, token: '' });
   const [smsAPIErr, setSmsAPIErr] = useState('');
-  const [smsAPICopied, setSmsAPICopied] = useState(false);
   const [testingProxy, setTestingProxy] = useState(false);
   const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | null>(null);
 
@@ -87,6 +220,11 @@ export const SettingsView: React.FC = () => {
       const next = normalizeSettingsPayload(d.settings || {});
       setSettings(next);
       setRepeatIntervalInput(String(next.notifications.telegram.alert_repeat_interval_sec));
+      setSavedWebhook({
+        enabled: !!next.notifications.webhook.enabled,
+        url: String(next.notifications.webhook.url || '').trim(),
+        secret: String(next.notifications.webhook.secret || '').trim(),
+      });
       setSavedSMSAPI({
         enabled: !!next.notifications.sms_api.enabled,
         token: String(next.notifications.sms_api.token || '').trim(),
@@ -217,9 +355,11 @@ export const SettingsView: React.FC = () => {
         notifications: {
           ...settings.notifications,
           webhook: {
-            ...settings.notifications.webhook,
-            secret: webhookSecret,
-            clear_secret: clearWebhookSecret,
+            enabled: !!settings.notifications.webhook.enabled,
+            url: String(settings.notifications.webhook.url || '').trim(),
+            secret: String(settings.notifications.webhook.secret || '').trim(),
+            incoming_sms: settings.notifications.webhook.incoming_sms,
+            incoming_call: settings.notifications.webhook.incoming_call,
           },
           sms_api: {
             enabled: !!smsAPI.enabled,
@@ -248,6 +388,11 @@ export const SettingsView: React.FC = () => {
     const next = normalizeSettingsPayload(d.settings || {});
     setSettings(next);
     setRepeatIntervalInput(String(next.notifications.telegram.alert_repeat_interval_sec));
+    setSavedWebhook({
+      enabled: !!next.notifications.webhook.enabled,
+      url: String(next.notifications.webhook.url || '').trim(),
+      secret: String(next.notifications.webhook.secret || '').trim(),
+    });
     setSavedSMSAPI({
       enabled: !!next.notifications.sms_api.enabled,
       token: String(next.notifications.sms_api.token || '').trim(),
@@ -258,8 +403,6 @@ export const SettingsView: React.FC = () => {
     });
     setSocks5Password('');
     setClearSocks5Password(false);
-    setWebhookSecret('');
-    setClearWebhookSecret(false);
     setBotToken('');
     setClearBotToken(false);
     setTelegramProxyPassword('');
@@ -620,41 +763,29 @@ export const SettingsView: React.FC = () => {
               placeholder="https://example.com/webhook"
               className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
             />
-            <div className="flex items-center justify-between mb-1">
-              <label className="text-slate-400">{t('settings.webhookSecret')}</label>
-              {settings.notifications.webhook.has_secret && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setClearWebhookSecret(!clearWebhookSecret);
-                    if (!clearWebhookSecret) setWebhookSecret('');
-                  }}
-                  className={`text-[11px] transition ${
-                    clearWebhookSecret ? 'text-amber-300' : 'text-slate-400 hover:text-rose-300'
-                  }`}
-                >
-                  {clearWebhookSecret ? t('settings.cancelClearSecret') : t('settings.clearSecret')}
-                </button>
-              )}
-            </div>
-            <input
-              type="password"
-              value={webhookSecret}
-              onChange={(e) => {
-                setWebhookSecret(e.target.value);
-                if (clearWebhookSecret) setClearWebhookSecret(false);
-              }}
-              disabled={clearWebhookSecret}
-              autoComplete="new-password"
-              placeholder={
-                clearWebhookSecret
-                  ? t('settings.secretClearOnSave')
-                  : settings.notifications.webhook.has_secret
-                    ? t('settings.savedKeep')
-                    : t('settings.webhookSecret')
+            <SecretTokenInput
+              id="webhook-secret-input"
+              label={t('settings.webhookSecret')}
+              value={settings.notifications.webhook.secret || ''}
+              placeholder={t('settings.webhookSecret')}
+              generateLabel={t('settings.tokenGenerate')}
+              copyLabel={t('settings.tokenCopy')}
+              copiedLabel={t('settings.tokenCopied')}
+              onChange={(nextVal) =>
+                setSettings({
+                  ...settings,
+                  notifications: {
+                    ...settings.notifications,
+                    webhook: { ...settings.notifications.webhook, secret: nextVal },
+                  },
+                })
               }
-              className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100 disabled:opacity-50"
             />
+            {(!!settings.notifications.webhook.enabled !== savedWebhook.enabled ||
+              String(settings.notifications.webhook.url || '').trim() !== savedWebhook.url ||
+              String(settings.notifications.webhook.secret || '').trim() !== savedWebhook.secret) && (
+              <p className="text-[11px] text-amber-300">{t('settings.webhookUnsavedHint')}</p>
+            )}
 
             {(() => {
               const smsAPICfg = settings.notifications.sms_api || {
@@ -673,37 +804,6 @@ export const SettingsView: React.FC = () => {
                     sms_api: { ...smsAPICfg, ...patch },
                   },
                 });
-              };
-
-              const handleCopySMSAPIToken = async () => {
-                if (!trimmedToken) return;
-                let ok = false;
-                try {
-                  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-                    await navigator.clipboard.writeText(trimmedToken);
-                    ok = true;
-                  }
-                } catch {
-                  ok = false;
-                }
-                if (!ok) {
-                  try {
-                    const ta = document.createElement('textarea');
-                    ta.value = trimmedToken;
-                    ta.style.position = 'fixed';
-                    ta.style.opacity = '0';
-                    document.body.appendChild(ta);
-                    ta.select();
-                    ok = document.execCommand('copy');
-                    document.body.removeChild(ta);
-                  } catch {
-                    ok = false;
-                  }
-                }
-                if (ok) {
-                  setSmsAPICopied(true);
-                  window.setTimeout(() => setSmsAPICopied(false), 2000);
-                }
               };
 
               return (
@@ -730,54 +830,20 @@ export const SettingsView: React.FC = () => {
                     {t('settings.enableSMSAPI')}
                   </label>
 
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="text-slate-400" htmlFor="sms-api-token-input">
-                        {t('settings.smsAPIToken')}
-                      </label>
-                      <div className="flex items-center gap-3">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            try {
-                              updateSMSAPI({ token: generateRandomRSSToken() });
-                              if (smsAPIErr) setSmsAPIErr('');
-                            } catch {
-                              // Ignore if browser crypto API is unavailable
-                            }
-                          }}
-                          className="inline-flex items-center gap-1 text-[11px] text-indigo-400 hover:text-indigo-300 transition"
-                        >
-                          <RefreshCw className="w-3 h-3" />
-                          {t('settings.smsAPIGenerateToken')}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={!trimmedToken}
-                          onClick={handleCopySMSAPIToken}
-                          className="inline-flex items-center gap-1 text-[11px] text-slate-300 hover:text-white transition disabled:opacity-50"
-                        >
-                          {smsAPICopied ? (
-                            <Check className="w-3 h-3 text-emerald-400" />
-                          ) : (
-                            <Copy className="w-3 h-3" />
-                          )}
-                          {smsAPICopied ? t('settings.smsAPICopied') : t('settings.smsAPICopyToken')}
-                        </button>
-                      </div>
-                    </div>
-                    <input
-                      id="sms-api-token-input"
-                      value={smsAPICfg.token || ''}
-                      onChange={(e) => {
-                        updateSMSAPI({ token: e.target.value });
-                        if (smsAPIErr) setSmsAPIErr('');
-                      }}
-                      placeholder={t('settings.smsAPITokenPlaceholder')}
-                      className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
-                    />
-                    {smsAPIErr && <p className="text-[11px] text-rose-400 mt-1">{smsAPIErr}</p>}
-                  </div>
+                  <SecretTokenInput
+                    id="sms-api-token-input"
+                    label={t('settings.smsAPIToken')}
+                    value={smsAPICfg.token || ''}
+                    placeholder={t('settings.smsAPITokenPlaceholder')}
+                    generateLabel={t('settings.tokenGenerate')}
+                    copyLabel={t('settings.tokenCopy')}
+                    copiedLabel={t('settings.tokenCopied')}
+                    error={smsAPIErr}
+                    onChange={(nextVal) => {
+                      updateSMSAPI({ token: nextVal });
+                      if (smsAPIErr) setSmsAPIErr('');
+                    }}
+                  />
 
                   <p className="text-[11px] text-slate-500 font-mono break-all">
                     {t('settings.smsAPIHint', { origin: window.location.origin })}
@@ -801,6 +867,9 @@ export const SettingsView: React.FC = () => {
               const rssURL = trimmedToken
                 ? `${window.location.origin}/api/rss?token=${encodeURIComponent(trimmedToken)}`
                 : '';
+              const rssDisplayURL = trimmedToken
+                ? `${window.location.origin}/api/rss?token=${rssTokenFocused ? encodeURIComponent(trimmedToken) : MASKED_SECRET}`
+                : '';
               const rssUnsaved =
                 !!rssCfg.enabled !== savedRSS.enabled || trimmedToken !== savedRSS.token;
 
@@ -816,30 +885,7 @@ export const SettingsView: React.FC = () => {
 
               const handleCopyRSSLink = async () => {
                 if (!rssURL) return;
-                let ok = false;
-                try {
-                  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-                    await navigator.clipboard.writeText(rssURL);
-                    ok = true;
-                  }
-                } catch {
-                  ok = false;
-                }
-                if (!ok) {
-                  try {
-                    const ta = document.createElement('textarea');
-                    ta.value = rssURL;
-                    ta.style.position = 'fixed';
-                    ta.style.opacity = '0';
-                    document.body.appendChild(ta);
-                    ta.select();
-                    ok = document.execCommand('copy');
-                    document.body.removeChild(ta);
-                  } catch {
-                    ok = false;
-                  }
-                }
-                if (ok) {
+                if (await copyTextToClipboard(rssURL)) {
                   setRssCopied(true);
                   window.setTimeout(() => setRssCopied(false), 2000);
                 }
@@ -869,39 +915,21 @@ export const SettingsView: React.FC = () => {
                     {t('settings.enableRSS')}
                   </label>
 
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="text-slate-400" htmlFor="rss-token-input">
-                        {t('settings.rssToken')}
-                      </label>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          try {
-                            updateRSS({ token: generateRandomRSSToken() });
-                            if (rssErr) setRssErr('');
-                          } catch {
-                            // Ignore if browser crypto API is unavailable
-                          }
-                        }}
-                        className="inline-flex items-center gap-1 text-[11px] text-indigo-400 hover:text-indigo-300 transition"
-                      >
-                        <RefreshCw className="w-3 h-3" />
-                        {t('settings.rssGenerateToken')}
-                      </button>
-                    </div>
-                    <input
-                      id="rss-token-input"
-                      value={rssCfg.token || ''}
-                      onChange={(e) => {
-                        updateRSS({ token: e.target.value });
-                        if (rssErr) setRssErr('');
-                      }}
-                      placeholder={t('settings.rssTokenPlaceholder')}
-                      className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
-                    />
-                    {rssErr && <p className="text-[11px] text-rose-400 mt-1">{rssErr}</p>}
-                  </div>
+                  <SecretTokenInput
+                    id="rss-token-input"
+                    label={t('settings.rssToken')}
+                    value={rssCfg.token || ''}
+                    placeholder={t('settings.rssTokenPlaceholder')}
+                    generateLabel={t('settings.tokenGenerate')}
+                    copyLabel={t('settings.tokenCopy')}
+                    copiedLabel={t('settings.tokenCopied')}
+                    error={rssErr}
+                    onFocusChange={setRssTokenFocused}
+                    onChange={(nextVal) => {
+                      updateRSS({ token: nextVal });
+                      if (rssErr) setRssErr('');
+                    }}
+                  />
 
                   <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-3 space-y-2">
                     <div className="text-slate-400">{t('settings.rssItemsLabel')}</div>
@@ -938,7 +966,7 @@ export const SettingsView: React.FC = () => {
                     <div className="flex items-center gap-2">
                       <input
                         readOnly
-                        value={rssURL}
+                        value={rssDisplayURL}
                         placeholder={`${window.location.origin}/api/rss?token=...`}
                         className="flex-1 min-w-0 rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-[11px] text-slate-300"
                       />
@@ -946,7 +974,7 @@ export const SettingsView: React.FC = () => {
                         type="button"
                         disabled={!rssURL}
                         onClick={handleCopyRSSLink}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-100 transition disabled:opacity-50 shrink-0"
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 transition disabled:opacity-40 disabled:pointer-events-none shrink-0"
                       >
                         {rssCopied ? (
                           <Check className="w-3.5 h-3.5 text-emerald-400" />

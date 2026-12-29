@@ -238,7 +238,7 @@ notifications:
 
 > 说明：
 > - WebUI 默认保留并复用 `incoming_sms` 与 `incoming_call` 开关；如需单独禁用某一类事件，请在 `config.yaml` 中修改对应字段。
-> - `secret` 在 API 响应中仅以只写方式处理（返回 `has_secret`，不会回显明文）。
+> - 在 WebUI 中，**Webhook Secret** 失去焦点时以星号遮罩显示，获得焦点时显示明文（支持随机生成与复制），已认证的设置接口会返回该值以便刷新页面后查看和复制。
 
 ### 2.2 投递机制与请求头
 

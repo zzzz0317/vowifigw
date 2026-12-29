@@ -38,7 +38,7 @@ func TestSensitiveConfigFieldsAreMaskedInJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{"sip-secret-2026", "webrtc-secret-2026", "webhook-secret-2026", "telegram-token-2026", "telegram-proxy-secret-2026"} {
+	for _, secret := range []string{"sip-secret-2026", "webrtc-secret-2026", "telegram-token-2026", "telegram-proxy-secret-2026"} {
 		if strings.Contains(string(raw), secret) {
 			t.Fatalf("JSON leaked %q: %s", secret, raw)
 		}
@@ -69,8 +69,8 @@ func TestSensitiveConfigFieldsAreMaskedInJSON(t *testing.T) {
 	if decoded.Line.WebRTC["has_password"] != true {
 		t.Fatal("WebRTC response lacks has_password=true")
 	}
-	if _, exists := decoded.Notifications.Webhook["secret"]; exists {
-		t.Fatal("webhook response includes secret field")
+	if decoded.Notifications.Webhook["secret"] != "webhook-secret-2026" {
+		t.Fatalf("webhook response secret = %#v, want webhook-secret-2026", decoded.Notifications.Webhook["secret"])
 	}
 	if decoded.Notifications.Webhook["has_secret"] != true {
 		t.Fatal("webhook response lacks has_secret=true")

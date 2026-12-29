@@ -125,8 +125,11 @@ func TestSettingsAPIMasksPreservesAndClearsNotificationSecrets(t *testing.T) {
 		t.Fatalf("update settings status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	raw := rec.Body.String()
-	if strings.Contains(raw, webhookSecret) || strings.Contains(raw, botToken) || strings.Contains(raw, telegramProxyPW) {
+	if strings.Contains(raw, botToken) || strings.Contains(raw, telegramProxyPW) {
 		t.Fatalf("settings response leaked a notification secret: %s", raw)
+	}
+	if !strings.Contains(raw, `"secret":"`+webhookSecret+`"`) {
+		t.Fatalf("settings response missing webhook secret: %s", raw)
 	}
 	if !strings.Contains(raw, `"has_secret":true`) || !strings.Contains(raw, `"has_token":true`) {
 		t.Fatalf("settings response lacks has_secret/has_token: %s", raw)
@@ -142,9 +145,9 @@ func TestSettingsAPIMasksPreservesAndClearsNotificationSecrets(t *testing.T) {
 	if saved.Telegram.Proxy.Password != telegramProxyPW || !saved.Telegram.Proxy.Enabled {
 		t.Fatalf("Telegram proxy was not saved: %+v", saved.Telegram.Proxy)
 	}
-	// Blank write-only fields keep the saved values.
+	// Omitted webhook secret and blank Telegram write-only fields keep saved values.
 	preserve := `{"notifications":{
-		"webhook":{"enabled":true,"url":"https://example.com/hook","secret":"","incoming_sms":true},
+		"webhook":{"enabled":true,"url":"https://example.com/hook","incoming_sms":true},
 		"telegram":{"enabled":true,"bot_token":"","chat_id":"12345","incoming_call":true,"api_url":"http://127.0.0.1:8081/base"}
 	}}`
 	rec = runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, preserve)
@@ -153,7 +156,7 @@ func TestSettingsAPIMasksPreservesAndClearsNotificationSecrets(t *testing.T) {
 	}
 	saved = s.cfgMgr.Snapshot().Notifications
 	if saved.Webhook.Secret != webhookSecret || saved.Telegram.BotToken != botToken {
-		t.Fatalf("blank notification fields did not preserve saved secrets")
+		t.Fatalf("omitted/blank notification fields did not preserve saved secrets")
 	}
 	if saved.Telegram.Proxy.Password != telegramProxyPW || saved.Telegram.Proxy.Username != "tgproxy" {
 		t.Fatalf("omitted Telegram proxy fields did not preserve saved proxy: %+v", saved.Telegram.Proxy)
@@ -174,6 +177,17 @@ func TestSettingsAPIMasksPreservesAndClearsNotificationSecrets(t *testing.T) {
 	saved = s.cfgMgr.Snapshot().Notifications
 	if saved.Webhook.Secret != "" || saved.Telegram.BotToken != "" {
 		t.Fatalf("clear flags did not clear notification secrets")
+	}
+	// Sending explicit empty string for webhook.secret clears it too.
+	s.cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Notifications.Webhook.Secret = webhookSecret
+	})
+	rec = runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, `{"notifications":{"webhook":{"secret":""}}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("empty webhook secret status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := s.cfgMgr.Snapshot().Notifications.Webhook.Secret; got != "" {
+		t.Fatalf("explicit empty webhook secret did not clear saved secret: %q", got)
 	}
 	if saved.Telegram.Proxy.Password != "" || saved.Telegram.Proxy.Username != "tgproxy" {
 		t.Fatalf("clear_proxy_password did not clear the Telegram proxy password: %+v", saved.Telegram.Proxy)

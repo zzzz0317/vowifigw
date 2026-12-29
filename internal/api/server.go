@@ -382,8 +382,17 @@ type rssSettingsPayload struct {
 	Status  *bool   `json:"status"`
 }
 
+type webhookSettingsPayload struct {
+	Enabled      *bool   `json:"enabled"`
+	URL          *string `json:"url"`
+	Secret       *string `json:"secret"`
+	ClearSecret  bool    `json:"clear_secret"`
+	IncomingSMS  *bool   `json:"incoming_sms"`
+	IncomingCall *bool   `json:"incoming_call"`
+}
+
 type notificationsSettingsPayload struct {
-	Webhook  *config.WebhookConfig    `json:"webhook"`
+	Webhook  *webhookSettingsPayload  `json:"webhook"`
 	SMSAPI   *smsAPISettingsPayload   `json:"sms_api"`
 	RSS      *rssSettingsPayload      `json:"rss"`
 	Telegram *telegramSettingsPayload `json:"telegram"`
@@ -499,14 +508,26 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		if body.Notifications != nil {
 			n := c.Notifications
 			if p := body.Notifications.Webhook; p != nil {
-				w := *p
-				if w.ClearSecret {
-					w.Secret = ""
-				} else if w.Secret == "" {
-					w.Secret = c.Notifications.Webhook.Secret
+				wh := c.Notifications.Webhook
+				if p.Enabled != nil {
+					wh.Enabled = *p.Enabled
 				}
-				w.ClearSecret = false
-				n.Webhook = w
+				if p.URL != nil {
+					wh.URL = *p.URL
+				}
+				if p.ClearSecret {
+					wh.Secret = ""
+				} else if p.Secret != nil {
+					wh.Secret = strings.TrimSpace(*p.Secret)
+				}
+				if p.IncomingSMS != nil {
+					wh.IncomingSMS = *p.IncomingSMS
+				}
+				if p.IncomingCall != nil {
+					wh.IncomingCall = *p.IncomingCall
+				}
+				wh.ClearSecret = false
+				n.Webhook = wh
 			}
 			if p := body.Notifications.SMSAPI; p != nil {
 				if p.Enabled != nil {

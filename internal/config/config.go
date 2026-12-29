@@ -166,17 +166,20 @@ type TelegramConfig struct {
 	AlertRepeatIntervalSec int          `yaml:"alert_repeat_interval_sec" json:"alert_repeat_interval_sec"`
 }
 
-// MarshalJSON keeps the webhook secret write-only in API responses.
+// MarshalJSON serializes webhook settings including secret for authenticated
+// settings views (the WebUI masks it when unfocused).
 func (w WebhookConfig) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Enabled      bool   `json:"enabled"`
 		URL          string `json:"url"`
+		Secret       string `json:"secret"`
 		HasSecret    bool   `json:"has_secret"`
 		IncomingSMS  bool   `json:"incoming_sms"`
 		IncomingCall bool   `json:"incoming_call"`
 	}{
 		Enabled:      w.Enabled,
 		URL:          w.URL,
+		Secret:       w.Secret,
 		HasSecret:    w.HasSecret || w.Secret != "",
 		IncomingSMS:  w.IncomingSMS,
 		IncomingCall: w.IncomingCall,

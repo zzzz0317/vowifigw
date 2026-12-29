@@ -238,7 +238,7 @@ notifications:
 
 > Notes:
 > - Saving from the WebUI preserves the existing `incoming_sms` and `incoming_call` flags. Edit `config.yaml` to disable either event type individually.
-> - `secret` is write-only in the settings API (`has_secret` is returned instead of the plaintext secret).
+> - In the WebUI, **Webhook Secret** is masked with asterisks when unfocused and revealed when focused (with Generate and Copy buttons), and the authenticated settings API returns it so it can be copied and edited across reloads.
 
 ### 2.2 Delivery Behavior & Headers
 

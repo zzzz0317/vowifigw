@@ -259,12 +259,23 @@ func (s *Store) ListThreads(ctx context.Context, lineID string) ([]ThreadSummary
 	return out, rows.Err()
 }
 
+// MarkThreadRead clears the unread flag for all unread messages in (lineID, peer)
+// and returns the number of rows marked as read.
+func (s *Store) MarkThreadRead(ctx context.Context, lineID, peer string) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE messages SET unread = 0 WHERE line_id = ? AND peer = ? AND unread = 1`, lineID, peer)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 // ListMessages lists messages in a conversation ordered chronologically, marking inbound messages as read.
 func (s *Store) ListMessages(ctx context.Context, lineID, peer string, limit int) ([]MessageRecord, error) {
 	if limit <= 0 {
 		limit = 200
 	}
-	_, _ = s.db.ExecContext(ctx, `UPDATE messages SET unread = 0 WHERE line_id = ? AND peer = ? AND unread = 1`, lineID, peer)
+	_, _ = s.MarkThreadRead(ctx, lineID, peer)
 
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, line_id, imsi, direction, peer, body, status, error, sip_call_id, rp_msg_ref, parts_total, created_at, updated_at

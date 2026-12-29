@@ -47,6 +47,8 @@ interface GatewayState {
   appendLog: (entry: LogEntry) => void;
   setLogs: (entries: LogEntry[]) => void;
   setThreads: (t: ThreadSummary[]) => void;
+  markThreadReadLocal: (lineID: string, peer: string) => void;
+  refreshThreads: () => Promise<void>;
   notifySMSEvent: (rec: MessageRecord) => void;
   setIncomingCall: (c: IncomingCallAlert | null) => void;
   setCalls: (c: CallRecord[]) => void;
@@ -62,6 +64,7 @@ interface GatewayState {
 }
 
 let csrfToken = '';
+let threadsReqSeq = 0;
 let wsStarted = false;
 let wsConn: WebSocket | null = null;
 let wsReconnectTimer: number | null = null;
@@ -165,11 +168,36 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
   setLogs: (logs) => set({ logs }),
   setThreads: (threads) => set({ threads }),
 
+  markThreadReadLocal: (lineID, peer) =>
+    set((state) => {
+      let changed = false;
+      const next = state.threads.map((th) => {
+        if (th.line_id === lineID && th.peer === peer && th.unread_count > 0) {
+          changed = true;
+          return { ...th, unread_count: 0 };
+        }
+        return th;
+      });
+      if (!changed) return state;
+      threadsReqSeq++;
+      return { threads: next };
+    }),
+
+  refreshThreads: async () => {
+    const seq = ++threadsReqSeq;
+    try {
+      const d = await apiFetch<{ threads: ThreadSummary[] }>('/api/messages/threads');
+      if (seq === threadsReqSeq) {
+        set({ threads: d.threads || [] });
+      }
+    } catch {
+      // ignore transient fetch errors
+    }
+  },
+
   notifySMSEvent: (rec) => {
     set((state) => ({ lastSMSSeq: state.lastSMSSeq + 1, lastSMSEvent: rec }));
-    apiFetch<{ threads: ThreadSummary[] }>('/api/messages/threads')
-      .then((d) => set({ threads: d.threads || [] }))
-      .catch(() => {});
+    void get().refreshThreads();
   },
 
   setIncomingCall: (incomingCall) => set({ incomingCall }),
@@ -258,6 +286,7 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
   },
 
   refreshAll: async () => {
+    const threadsSeq = ++threadsReqSeq;
     const [rData, lData, tData, logData, cData, sData] = await Promise.all([
       apiFetch<{ cards: SIMIdentity[] }>('/api/readers').catch(() => ({ cards: [] })),
       apiFetch<{ lines: LineConfig[] }>('/api/lines').catch(() => ({ lines: [] })),
@@ -277,7 +306,7 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
     set({
       cards: rData.cards || [],
       lines: lData.lines || [],
-      threads: tData.threads || [],
+      threads: threadsSeq === threadsReqSeq ? (tData.threads || []) : get().threads,
       logs: logData.logs || [],
       calls: cData.calls || [],
       defaultUserAgent: sData.settings?.sip?.default_user_agent || get().defaultUserAgent,
@@ -286,6 +315,9 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
         ? normalizeLanguage(sData.settings.language)
         : get().language,
     });
+    if (threadsSeq !== threadsReqSeq) {
+      void get().refreshThreads();
+    }
   },
 }));
 
@@ -322,6 +354,12 @@ export function startRealtimeWebSocket() {
             break;
           case 'sms':
             if (msg.message) s.notifySMSEvent(msg.message);
+            break;
+          case 'sms_read':
+            if (msg.line_id && msg.peer) {
+              s.markThreadReadLocal(msg.line_id, msg.peer);
+              void s.refreshThreads();
+            }
             break;
           case 'incoming_call':
             s.setIncomingCall({

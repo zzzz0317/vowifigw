@@ -295,12 +295,27 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	lineID := r.PathValue("id")
 	peer := r.URL.Query().Get("peer")
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	marked, err := s.db.MarkThreadRead(r.Context(), lineID, peer)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	msgs, err := s.db.ListMessages(r.Context(), lineID, peer, limit)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
+	if marked > 0 {
+		s.BroadcastJSON(map[string]any{
+			"type":    "sms_read",
+			"line_id": lineID,
+			"peer":    peer,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"messages":    msgs,
+		"marked_read": marked,
+	})
 }
 
 func (s *Server) handleSendSMS(w http.ResponseWriter, r *http.Request) {

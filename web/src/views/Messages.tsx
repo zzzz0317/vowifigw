@@ -6,10 +6,11 @@ import { useT } from '../i18n/useT';
 
 export const Messages: React.FC = () => {
   const t = useT();
-  const { lines, threads, lastSMSSeq, refreshAll } = useGatewayStore();
+  const { lines, threads, lastSMSSeq, refreshAll, markThreadReadLocal, refreshThreads } = useGatewayStore();
   const [filterLineID, setFilterLineID] = useState<string>('');
   const [selectedLineID, setSelectedLineID] = useState<string>('');
   const [selectedPeer, setSelectedPeer] = useState<string>('');
+  const [readTrigger, setReadTrigger] = useState(0);
   const [messages, setMessages] = useState<MessageRecord[]>([]);
   const [newPeerInput, setNewPeerInput] = useState('');
   const [composeText, setComposeText] = useState('');
@@ -24,12 +25,28 @@ export const Messages: React.FC = () => {
 
   useEffect(() => {
     if (!selectedLineID || !selectedPeer) return;
-    apiFetch<{ messages: MessageRecord[] }>(
+    let cancelled = false;
+    markThreadReadLocal(selectedLineID, selectedPeer);
+    apiFetch<{ messages: MessageRecord[]; marked_read?: number }>(
       `/api/lines/${selectedLineID}/messages?peer=${encodeURIComponent(selectedPeer)}`
     )
-      .then((d) => setMessages(d.messages || []))
-      .catch(() => {});
-  }, [selectedLineID, selectedPeer, lastSMSSeq]);
+      .then((d) => {
+        if (cancelled) return;
+        setMessages(d.messages || []);
+        markThreadReadLocal(selectedLineID, selectedPeer);
+        if ((d.marked_read ?? 0) > 0) {
+          void refreshThreads();
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          void refreshThreads();
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedLineID, selectedPeer, lastSMSSeq, readTrigger, markThreadReadLocal, refreshThreads]);
 
   const visibleThreads = threads.filter((t) => !filterLineID || t.line_id === filterLineID);
 
@@ -130,8 +147,15 @@ export const Messages: React.FC = () => {
                 <button
                   key={`${t.line_id}-${t.peer}`}
                   onClick={() => {
+                    const alreadySelected = selectedLineID === t.line_id && selectedPeer === t.peer;
                     setSelectedLineID(t.line_id);
                     setSelectedPeer(t.peer);
+                    if (t.unread_count > 0) {
+                      markThreadReadLocal(t.line_id, t.peer);
+                      if (alreadySelected) {
+                        setReadTrigger((n) => n + 1);
+                      }
+                    }
                   }}
                   className={`w-full text-left p-3 hover:bg-slate-800/60 transition space-y-1 ${
                     active ? 'bg-indigo-600/15 border-l-2 border-indigo-500' : ''

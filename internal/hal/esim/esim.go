@@ -231,6 +231,9 @@ func BuildLPACArgs(req OperationRequest) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
+		if nickname == "" {
+			return []string{"profile", "nickname", iccid}, nil
+		}
 		return []string{"profile", "nickname", iccid, nickname}, nil
 
 	case OperationNotificationList:
@@ -289,8 +292,8 @@ func validateActivationCode(value string) (string, error) {
 
 func validateNickname(value string) (string, error) {
 	nickname := strings.TrimSpace(value)
-	if nickname == "" || utf8.RuneCountInString(nickname) > 64 {
-		return "", fmt.Errorf("%w: nickname must be 1-64 characters", ErrInvalidRequest)
+	if !utf8.ValidString(nickname) || len(nickname) > 64 {
+		return "", fmt.Errorf("%w: nickname must be at most 64 UTF-8 bytes", ErrInvalidRequest)
 	}
 	if strings.HasPrefix(nickname, "-") {
 		return "", fmt.Errorf("%w: nickname must not start with '-'", ErrInvalidRequest)
@@ -401,8 +404,7 @@ func (s *Service) RunOperation(ctx context.Context, readerName, isdrAID string, 
 	}
 
 	if isProfileMutation(req.Operation) {
-		_ = act.DropSession(ctx)
-		_, _ = s.halMgr.ScanOnce(ctx)
+		_, _ = s.halMgr.RefreshReader(ctx, act.Identity().ReaderID)
 	}
 	return result, nil
 }

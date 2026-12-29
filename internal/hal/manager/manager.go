@@ -618,6 +618,31 @@ func (m *Manager) ProbeWithPIN(ctx context.Context, readerID, pin string) (hal.S
 	return id, nil
 }
 
+// RefreshReader cold-resets the card session on readerID (so a newly enabled/disabled
+// eUICC profile boots on basic channel 0), re-probes ICCID/IMSI, and emits EventCardUpdated.
+func (m *Manager) RefreshReader(ctx context.Context, readerID string) (hal.SIMIdentity, error) {
+	act, err := m.ActorByReader(readerID)
+	if err != nil {
+		return hal.SIMIdentity{}, err
+	}
+	resetCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	_ = act.ExecuteWithState(resetCtx, false, func(txCtx context.Context, sess hal.CardSession, st *actorSessionState) error {
+		if rs, ok := sess.(hal.ResettableSession); ok {
+			if rerr := rs.Reset(txCtx); rerr == nil {
+				*st = actorSessionState{epoch: sessionEpoch(sess)}
+				return nil
+			}
+		}
+		return hal.ErrCardIdentityChange // forces ReaderActor.loop() to drop and reconnect on next probe
+	})
+
+	id := m.probeReader(ctx, act, "")
+	m.emit(Event{Type: EventCardUpdated, ReaderID: act.desc.ID, Identity: id})
+	return id, nil
+}
+
 // ResolveActor locates the exact ReaderActor holding a SIM card:
 //  1. Authoritative ICCID match across all present cards (works even if user moved SIM to another USB reader!)
 //  2. Physical USBPortPath match ONLY IF its card ICCID is empty or matches expectedICCID (never burns PIN on wrong card!)

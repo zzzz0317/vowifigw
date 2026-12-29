@@ -61,6 +61,11 @@ func TestBuildLPACArgsAllowlist(t *testing.T) {
 			want: []string{"profile", "nickname", iccid, "Travel SIM"},
 		},
 		{
+			name: "profile nickname clear",
+			req:  OperationRequest{Operation: "profile_nickname", ICCID: iccid, Nickname: ""},
+			want: []string{"profile", "nickname", iccid},
+		},
+		{
 			name: "notification list",
 			req:  OperationRequest{Operation: "notification_list"},
 			want: []string{"notification", "list"},
@@ -101,6 +106,7 @@ func TestBuildLPACArgsRejectsUnsafeInputs(t *testing.T) {
 		{Operation: "profile_enable", ICCID: "not-a-number"},
 		{Operation: "profile_enable", ICCID: strings.Repeat("9", 30)},
 		{Operation: "profile_nickname", ICCID: iccid, Nickname: "-option"},
+		{Operation: "profile_nickname", ICCID: iccid, Nickname: strings.Repeat("卡", 22)},
 		{Operation: "notification_process", Sequence: "0"},
 		{Operation: "notification_remove", Sequence: "1;rm"},
 	}

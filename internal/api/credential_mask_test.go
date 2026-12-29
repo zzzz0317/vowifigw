@@ -196,4 +196,31 @@ func TestSettingsAPIMasksPreservesAndClearsNotificationSecrets(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid Telegram API URL status=%d body=%s", rec.Code, rec.Body.String())
 	}
+
+	// Update and preserve Telegram disconnect alert settings, and reject negative interval.
+	updateAlert := `{"notifications":{"telegram":{"enabled":true,"chat_id":"12345","disconnect_alert":false,"alert_repeat_interval_sec":900}}}`
+	rec = runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, updateAlert)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update alert settings status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	tg := s.cfgMgr.Snapshot().Notifications.Telegram
+	if tg.DisconnectAlert || tg.AlertRepeatIntervalSec != 900 {
+		t.Fatalf("unexpected updated alert settings: disconnect_alert=%v repeat=%d", tg.DisconnectAlert, tg.AlertRepeatIntervalSec)
+	}
+
+	omitAlert := `{"notifications":{"telegram":{"enabled":true,"chat_id":"12345"}}}`
+	rec = runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, omitAlert)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("omit alert settings status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	tg = s.cfgMgr.Snapshot().Notifications.Telegram
+	if tg.DisconnectAlert || tg.AlertRepeatIntervalSec != 900 {
+		t.Fatalf("omitted alert settings were not preserved: disconnect_alert=%v repeat=%d", tg.DisconnectAlert, tg.AlertRepeatIntervalSec)
+	}
+
+	negAlert := `{"notifications":{"telegram":{"alert_repeat_interval_sec":-1}}}`
+	rec = runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, negAlert)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("negative alert interval status=%d body=%s", rec.Code, rec.Body.String())
+	}
 }

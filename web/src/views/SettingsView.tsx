@@ -20,7 +20,21 @@ const normalizeSettingsPayload = (next: any) => {
   next.epdg = next.epdg || {};
   next.epdg.socks5 = { ...DEFAULT_SOCKS5, ...(next.epdg.socks5 || {}) };
   next.notifications = next.notifications || {};
-  next.notifications.telegram = next.notifications.telegram || {};
+  next.notifications.telegram = {
+    disconnect_alert: true,
+    alert_repeat_interval_sec: 1800,
+    ...(next.notifications.telegram || {}),
+  };
+  if (typeof next.notifications.telegram.disconnect_alert !== 'boolean') {
+    next.notifications.telegram.disconnect_alert = true;
+  }
+  if (
+    typeof next.notifications.telegram.alert_repeat_interval_sec !== 'number' ||
+    !Number.isFinite(next.notifications.telegram.alert_repeat_interval_sec) ||
+    next.notifications.telegram.alert_repeat_interval_sec < 0
+  ) {
+    next.notifications.telegram.alert_repeat_interval_sec = 1800;
+  }
   next.notifications.telegram.proxy = {
     ...DEFAULT_SOCKS5,
     ...(next.notifications.telegram.proxy || {}),
@@ -43,6 +57,8 @@ export const SettingsView: React.FC = () => {
   const [clearBotToken, setClearBotToken] = useState(false);
   const [telegramProxyPassword, setTelegramProxyPassword] = useState('');
   const [clearTelegramProxyPassword, setClearTelegramProxyPassword] = useState(false);
+  const [repeatIntervalInput, setRepeatIntervalInput] = useState('1800');
+  const [telegramAlertErr, setTelegramAlertErr] = useState('');
   const [testingProxy, setTestingProxy] = useState(false);
   const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | null>(null);
 
@@ -50,6 +66,7 @@ export const SettingsView: React.FC = () => {
     apiFetch('/api/settings').then((d) => {
       const next = normalizeSettingsPayload(d.settings || {});
       setSettings(next);
+      setRepeatIntervalInput(String(next.notifications.telegram.alert_repeat_interval_sec));
       setDetectedIP(d.detected_ipv4 || '');
     });
   }, []);
@@ -125,6 +142,13 @@ export const SettingsView: React.FC = () => {
     e.preventDefault();
     setSavedMsg('');
     setCredentialMsg('');
+    const trimmedRepeat = repeatIntervalInput.trim();
+    const parsedRepeatSec = trimmedRepeat === '' ? 1800 : Number(trimmedRepeat);
+    if (!Number.isInteger(parsedRepeatSec) || parsedRepeatSec < 0) {
+      setTelegramAlertErr(t('settings.telegramRepeatIntervalError'));
+      return;
+    }
+    setTelegramAlertErr('');
     const d = await apiFetch('/api/settings', {
       method: 'PUT',
       body: JSON.stringify({
@@ -151,6 +175,8 @@ export const SettingsView: React.FC = () => {
             ...settings.notifications.telegram,
             bot_token: botToken,
             clear_token: clearBotToken,
+            disconnect_alert: !!settings.notifications.telegram.disconnect_alert,
+            alert_repeat_interval_sec: parsedRepeatSec,
             clear_proxy_password: clearTelegramProxyPassword,
             proxy: { ...tgProxy, password: telegramProxyPassword },
           },
@@ -160,6 +186,7 @@ export const SettingsView: React.FC = () => {
     });
     const next = normalizeSettingsPayload(d.settings || {});
     setSettings(next);
+    setRepeatIntervalInput(String(next.notifications.telegram.alert_repeat_interval_sec));
     setSocks5Password('');
     setClearSocks5Password(false);
     setWebhookSecret('');
@@ -644,6 +671,54 @@ export const SettingsView: React.FC = () => {
               placeholder="Chat ID"
               className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
             />
+            <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-3 space-y-2">
+              <label className="flex items-center gap-2 text-slate-200 font-medium">
+                <input
+                  type="checkbox"
+                  checked={!!settings.notifications.telegram.disconnect_alert}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      notifications: {
+                        ...settings.notifications,
+                        telegram: {
+                          ...settings.notifications.telegram,
+                          disconnect_alert: e.target.checked,
+                        },
+                      },
+                    })
+                  }
+                />
+                {t('settings.telegramDisconnectAlert')}
+              </label>
+              <p className="text-[11px] text-slate-400">
+                {t('settings.telegramDisconnectAlertDesc')}
+              </p>
+              <div>
+                <label className="text-slate-400 block mb-1" htmlFor="telegram-alert-repeat-interval">
+                  {t('settings.telegramRepeatInterval')}
+                </label>
+                <input
+                  id="telegram-alert-repeat-interval"
+                  type="number"
+                  min={0}
+                  step={1}
+                  disabled={!settings.notifications.telegram.disconnect_alert}
+                  value={repeatIntervalInput}
+                  onChange={(e) => {
+                    setRepeatIntervalInput(e.target.value);
+                    if (telegramAlertErr) setTelegramAlertErr('');
+                  }}
+                  className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100 disabled:opacity-50"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  {t('settings.telegramRepeatIntervalHelp')}
+                </p>
+                {telegramAlertErr && (
+                  <p className="text-[11px] text-rose-400 mt-1">{telegramAlertErr}</p>
+                )}
+              </div>
+            </div>
             <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-3 space-y-2">
               <label className="flex items-center gap-2 text-slate-200 font-medium">
                 <input

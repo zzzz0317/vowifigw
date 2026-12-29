@@ -24,6 +24,10 @@ var ErrInvalidSIPAccount = errors.New("config: invalid SIP account")
 // DefaultTelegramAPIURL is the public Telegram Bot API base URL.
 const DefaultTelegramAPIURL = "https://api.telegram.org"
 
+// DefaultTelegramAlertRepeatSec is the default repeat reminder interval (in seconds)
+// while a line remains offline or faulted.
+const DefaultTelegramAlertRepeatSec = 1800
+
 // DefaultLanguage is the default console/API language when none is configured.
 const DefaultLanguage = "en"
 
@@ -134,15 +138,17 @@ type WebhookConfig struct {
 }
 
 type TelegramConfig struct {
-	Enabled      bool         `yaml:"enabled" json:"enabled"`
-	BotToken     string       `yaml:"bot_token" json:"bot_token"`
-	HasToken     bool         `yaml:"-" json:"has_token"`
-	ClearToken   bool         `yaml:"-" json:"clear_token"`
-	APIURL       string       `yaml:"api_url,omitempty" json:"api_url"`
-	Proxy        SOCKS5Config `yaml:"proxy,omitempty" json:"proxy"`
-	ChatID       string       `yaml:"chat_id" json:"chat_id"`
-	IncomingSMS  bool         `yaml:"incoming_sms" json:"incoming_sms"`
-	IncomingCall bool         `yaml:"incoming_call" json:"incoming_call"`
+	Enabled                bool         `yaml:"enabled" json:"enabled"`
+	BotToken               string       `yaml:"bot_token" json:"bot_token"`
+	HasToken               bool         `yaml:"-" json:"has_token"`
+	ClearToken             bool         `yaml:"-" json:"clear_token"`
+	APIURL                 string       `yaml:"api_url,omitempty" json:"api_url"`
+	Proxy                  SOCKS5Config `yaml:"proxy,omitempty" json:"proxy"`
+	ChatID                 string       `yaml:"chat_id" json:"chat_id"`
+	IncomingSMS            bool         `yaml:"incoming_sms" json:"incoming_sms"`
+	IncomingCall           bool         `yaml:"incoming_call" json:"incoming_call"`
+	DisconnectAlert        bool         `yaml:"disconnect_alert" json:"disconnect_alert"`
+	AlertRepeatIntervalSec int          `yaml:"alert_repeat_interval_sec" json:"alert_repeat_interval_sec"`
 }
 
 // MarshalJSON keeps the webhook secret write-only in API responses.
@@ -167,21 +173,25 @@ func (t TelegramConfig) MarshalJSON() ([]byte, error) {
 	proxy := t.Proxy
 	proxy.HasPassword = proxy.HasPassword || proxy.Password != ""
 	return json.Marshal(struct {
-		Enabled      bool         `json:"enabled"`
-		HasToken     bool         `json:"has_token"`
-		APIURL       string       `json:"api_url"`
-		Proxy        SOCKS5Config `json:"proxy"`
-		ChatID       string       `json:"chat_id"`
-		IncomingSMS  bool         `json:"incoming_sms"`
-		IncomingCall bool         `json:"incoming_call"`
+		Enabled                bool         `json:"enabled"`
+		HasToken               bool         `json:"has_token"`
+		APIURL                 string       `json:"api_url"`
+		Proxy                  SOCKS5Config `json:"proxy"`
+		ChatID                 string       `json:"chat_id"`
+		IncomingSMS            bool         `json:"incoming_sms"`
+		IncomingCall           bool         `json:"incoming_call"`
+		DisconnectAlert        bool         `json:"disconnect_alert"`
+		AlertRepeatIntervalSec int          `json:"alert_repeat_interval_sec"`
 	}{
-		Enabled:      t.Enabled,
-		HasToken:     t.HasToken || t.BotToken != "",
-		APIURL:       t.APIURL,
-		Proxy:        proxy,
-		ChatID:       t.ChatID,
-		IncomingSMS:  t.IncomingSMS,
-		IncomingCall: t.IncomingCall,
+		Enabled:                t.Enabled,
+		HasToken:               t.HasToken || t.BotToken != "",
+		APIURL:                 t.APIURL,
+		Proxy:                  proxy,
+		ChatID:                 t.ChatID,
+		IncomingSMS:            t.IncomingSMS,
+		IncomingCall:           t.IncomingCall,
+		DisconnectAlert:        t.DisconnectAlert,
+		AlertRepeatIntervalSec: t.AlertRepeatIntervalSec,
 	})
 }
 
@@ -335,10 +345,12 @@ func Default() Config {
 		Notifications: NotificationsConfig{
 			Webhook: WebhookConfig{IncomingSMS: true, IncomingCall: true},
 			Telegram: TelegramConfig{
-				APIURL:       DefaultTelegramAPIURL,
-				Proxy:        SOCKS5Config{IPFamily: "prefer_ipv4"},
-				IncomingSMS:  true,
-				IncomingCall: true,
+				APIURL:                 DefaultTelegramAPIURL,
+				Proxy:                  SOCKS5Config{IPFamily: "prefer_ipv4"},
+				IncomingSMS:            true,
+				IncomingCall:           true,
+				DisconnectAlert:        true,
+				AlertRepeatIntervalSec: DefaultTelegramAlertRepeatSec,
 			},
 		},
 		Logging: LoggingConfig{
@@ -559,6 +571,9 @@ func normalizeTelegramConfig(t *TelegramConfig) {
 	}
 	if ValidateTelegramAPIURL(t.APIURL) == nil {
 		t.APIURL = strings.TrimRight(t.APIURL, "/")
+	}
+	if t.AlertRepeatIntervalSec < 0 {
+		t.AlertRepeatIntervalSec = DefaultTelegramAlertRepeatSec
 	}
 	NormalizeSOCKS5(&t.Proxy)
 }

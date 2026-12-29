@@ -28,7 +28,9 @@ func TestSensitiveConfigFieldsAreMaskedInJSON(t *testing.T) {
 					Username: "tgproxy",
 					Password: "telegram-proxy-secret-2026",
 				},
-				ChatID: "12345",
+				ChatID:                 "12345",
+				DisconnectAlert:        true,
+				AlertRepeatIntervalSec: 1800,
 			},
 		},
 	}
@@ -81,6 +83,12 @@ func TestSensitiveConfigFieldsAreMaskedInJSON(t *testing.T) {
 	}
 	if decoded.Notifications.Telegram["api_url"] != "https://telegram.example.com" {
 		t.Fatalf("telegram api_url missing from response: %#v", decoded.Notifications.Telegram)
+	}
+	if decoded.Notifications.Telegram["disconnect_alert"] != true {
+		t.Fatalf("telegram disconnect_alert missing or false: %#v", decoded.Notifications.Telegram)
+	}
+	if decoded.Notifications.Telegram["alert_repeat_interval_sec"] != float64(1800) {
+		t.Fatalf("telegram alert_repeat_interval_sec = %#v, want 1800", decoded.Notifications.Telegram["alert_repeat_interval_sec"])
 	}
 	tgProxy, ok := decoded.Notifications.Telegram["proxy"].(map[string]any)
 	if !ok {

@@ -251,17 +251,18 @@ func (b *USBBackend) ListReaders(_ context.Context) ([]hal.ReaderDescriptor, err
 		for slot := uint8(0); slot <= d.cls.MaxSlotIndex; slot++ {
 			id := fmt.Sprintf("ccid:%s:if%d:s%d", d.portPath, d.ifNum, slot)
 			rd := hal.ReaderDescriptor{
-				ID:          id,
-				Backend:     "ccid",
-				Name:        fmt.Sprintf("%s [%s]", d.name, d.portPath),
-				USBPortPath: d.portPath,
-				VendorID:    d.vid,
-				ProductID:   d.pid,
-				SlotIndex:   slot,
+				ID:             id,
+				Backend:        "ccid",
+				Name:           fmt.Sprintf("%s [%s]", d.name, d.portPath),
+				USBPortPath:    d.portPath,
+				VendorID:       d.vid,
+				ProductID:      d.pid,
+				SlotIndex:      slot,
+				DeviceInstance: fmt.Sprintf("%d:%d", d.bus, d.addr),
 			}
 
-			// If we already hold an open active session on this reader, use its live state without disturbing APDUs!
-			if active, ok := b.activeConns[id]; ok {
+			// If we already hold an open active session on the exact same USB device instance, use its live state without disturbing APDUs!
+			if active, ok := b.activeConns[id]; ok && active.info.bus == d.bus && active.info.addr == d.addr {
 				rd.CardPresent, rd.ATRHex = active.liveStatus()
 				out = append(out, rd)
 				continue
@@ -294,10 +295,6 @@ func (b *USBBackend) Connect(_ context.Context, readerID string) (hal.CardSessio
 		return nil, fmt.Errorf("ccid backend closed")
 	}
 
-	if existing, ok := b.activeConns[readerID]; ok {
-		return existing, nil
-	}
-
 	devs, err := b.scanDevices()
 	if err != nil {
 		return nil, err
@@ -321,6 +318,18 @@ func (b *USBBackend) Connect(_ context.Context, readerID string) (hal.CardSessio
 	}
 	if target == nil {
 		return nil, fmt.Errorf("%w: %s", hal.ErrReaderNotFound, readerID)
+	}
+
+	if existing, ok := b.activeConns[readerID]; ok {
+		if existing.info.bus == target.bus && existing.info.addr == target.addr {
+			existing.mu.Lock()
+			closed := existing.closed || existing.handle == nil
+			existing.mu.Unlock()
+			if !closed {
+				return existing, nil
+			}
+		}
+		delete(b.activeConns, readerID)
 	}
 
 	handle, libCtx, err := b.openInterface(*target)
@@ -997,7 +1006,9 @@ func (s *usbCardSession) bulkExchangeSeq(outPkt []byte, expectedSeq uint8, timeo
 
 func (s *usbCardSession) Disconnect() error {
 	s.backend.mu.Lock()
-	delete(s.backend.activeConns, s.readerID)
+	if s.backend.activeConns[s.readerID] == s {
+		delete(s.backend.activeConns, s.readerID)
+	}
 	s.backend.mu.Unlock()
 
 	s.mu.Lock()

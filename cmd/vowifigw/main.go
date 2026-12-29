@@ -139,8 +139,15 @@ func main() {
 
 	imsCoord := ims.NewCoordinator(cfgMgr, logHub, smsEng, sipSrv, pushDisp)
 	sup := supervisor.NewManager(appCtx, cfgMgr, hm, logHub, imsCoord)
+	pushDisp.SetContext(appCtx)
+	pushDisp.NotifyStartup(20 * time.Second)
+	sup.OnLineStatus(pushDisp.ObserveLineStatus)
+	go pushDisp.RunAlertMonitor(appCtx)
 
 	apiSrv = api.NewServer(cfgMgr, hm, sup, imsCoord, sipSrv, esimSvc, db, logHub, authMgr)
+	initScanCtx, initScanCancel := context.WithTimeout(appCtx, 8*time.Second)
+	hm.WaitInitialScan(initScanCtx)
+	initScanCancel()
 	sup.StartAllEnabled()
 
 	httpSrv := &http.Server{

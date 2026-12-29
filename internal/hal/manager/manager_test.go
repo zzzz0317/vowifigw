@@ -204,3 +204,188 @@ func TestActorByReader(t *testing.T) {
 		t.Fatalf("ActorByReader(nonexistent) err = %v, want ErrReaderNotFound", err)
 	}
 }
+
+type mockICCIDSession struct {
+	selected string
+}
+
+func (mockICCIDSession) ATR() []byte { return []byte{0x3B, 0x90} }
+
+func (s *mockICCIDSession) Transmit(_ context.Context, cmd []byte) ([]byte, byte, byte, error) {
+	if len(cmd) < 4 {
+		return nil, 0x6F, 0x00, nil
+	}
+	switch cmd[1] {
+	case 0xA4:
+		if cmd[2] == 0x04 {
+			s.selected = "USIM"
+			return nil, 0x90, 0x00, nil
+		}
+		if len(cmd) >= 7 {
+			fid := uint16(cmd[5])<<8 | uint16(cmd[6])
+			switch fid {
+			case 0x3F00:
+				s.selected = "MF"
+				return nil, 0x90, 0x00, nil
+			case 0x2FE2:
+				s.selected = "ICCID"
+				return nil, 0x90, 0x00, nil
+			case 0x6F07:
+				s.selected = "IMSI"
+				return nil, 0x90, 0x00, nil
+			}
+		}
+		return nil, 0x6A, 0x82, nil
+	case 0xB0:
+		if s.selected == "ICCID" {
+			// BCD swapped nibbles for ICCID 89441234567890123456
+			return []byte{0x98, 0x44, 0x21, 0x43, 0x65, 0x87, 0x09, 0x21, 0x43, 0x65}, 0x90, 0x00, nil
+		}
+		if s.selected == "IMSI" {
+			return []byte{0x08, 0x29, 0x43, 0x01, 0x21, 0x43, 0x65, 0x87, 0x09}, 0x90, 0x00, nil
+		}
+		return nil, 0x69, 0x86, nil
+	case 0x20:
+		return nil, 0x90, 0x00, nil
+	default:
+		return nil, 0x6D, 0x00, nil
+	}
+}
+
+func (mockICCIDSession) Disconnect() error { return nil }
+
+type reenumBackend struct {
+	mu      sync.Mutex
+	readers []hal.ReaderDescriptor
+}
+
+func (b *reenumBackend) Name() string { return "reenum" }
+
+func (b *reenumBackend) ListReaders(context.Context) ([]hal.ReaderDescriptor, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]hal.ReaderDescriptor(nil), b.readers...), nil
+}
+
+func (b *reenumBackend) Connect(_ context.Context, readerID string) (hal.CardSession, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, r := range b.readers {
+		if r.ID == readerID && r.CardPresent {
+			return &mockICCIDSession{}, nil
+		}
+	}
+	return nil, hal.ErrNoCard
+}
+
+func (b *reenumBackend) Close() error { return nil }
+
+func TestScanOnceDetectsReEnumerationAndCarriesRemovedICCID(t *testing.T) {
+	backend := &reenumBackend{
+		readers: []hal.ReaderDescriptor{
+			{
+				ID:             "ccid:1-1:if0:s0",
+				Backend:        "ccid",
+				Name:           "Reader A",
+				USBPortPath:    "1-1",
+				CardPresent:    true,
+				DeviceInstance: "1:5",
+			},
+		},
+	}
+	m := New(backend, nil, 0, 2)
+	defer m.Close()
+
+	var evMu sync.Mutex
+	var events []Event
+	m.OnEvent(func(ev Event) {
+		evMu.Lock()
+		events = append(events, ev)
+		evMu.Unlock()
+	})
+	clearEvents := func() {
+		evMu.Lock()
+		events = nil
+		evMu.Unlock()
+	}
+
+	ctx := context.Background()
+	cards, err := m.ScanOnce(ctx)
+	if err != nil || len(cards) != 1 || cards[0].ICCID != "89441234567890123456" {
+		t.Fatalf("initial scan failed: err=%v cards=%+v", err, cards)
+	}
+
+	// Same reader ID with a new DeviceInstance must trigger reader_removed -> reader_added -> card_inserted.
+	clearEvents()
+	backend.mu.Lock()
+	backend.readers[0].DeviceInstance = "1:6"
+	backend.mu.Unlock()
+	if _, err := m.ScanOnce(ctx); err != nil {
+		t.Fatalf("re-enumeration ScanOnce: %v", err)
+	}
+	evMu.Lock()
+	gotTypes := make([]EventType, len(events))
+	for i, ev := range events {
+		gotTypes[i] = ev.Type
+	}
+	evMu.Unlock()
+	wantTypes := []EventType{EventReaderRemoved, EventReaderAdded, EventCardInserted}
+	if !reflect.DeepEqual(gotTypes, wantTypes) {
+		t.Fatalf("re-enumeration events = %v, want %v", gotTypes, wantTypes)
+	}
+
+	// Card removal must clear ICCID in Cards() while carrying the removed ICCID on EventCardRemoved.
+	clearEvents()
+	backend.mu.Lock()
+	backend.readers[0].CardPresent = false
+	backend.mu.Unlock()
+	cards, err = m.ScanOnce(ctx)
+	if err != nil || len(cards) != 1 || cards[0].Present || cards[0].ICCID != "" {
+		t.Fatalf("card removal Cards() = %+v err=%v", cards, err)
+	}
+	evMu.Lock()
+	var removedEvent *Event
+	for i := range events {
+		if events[i].Type == EventCardRemoved {
+			removedEvent = &events[i]
+			break
+		}
+	}
+	evMu.Unlock()
+	if removedEvent == nil {
+		t.Fatal("EventCardRemoved not emitted")
+	}
+	if removedEvent.Identity.ICCID != "89441234567890123456" {
+		t.Fatalf("EventCardRemoved ICCID = %q, want 89441234567890123456", removedEvent.Identity.ICCID)
+	}
+}
+
+func TestWaitInitialScan(t *testing.T) {
+	m := New(&countingBackend{}, nil, 0, 2)
+
+	// Cancelled context must return false before the first scan finishes.
+	cCtx, cCancel := context.WithCancel(context.Background())
+	cCancel()
+	if m.WaitInitialScan(cCtx) {
+		t.Fatal("WaitInitialScan returned true on cancelled context before initial scan")
+	}
+
+	done := make(chan bool, 1)
+	go func() {
+		done <- m.WaitInitialScan(context.Background())
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	if _, err := m.ScanOnce(context.Background()); err != nil {
+		t.Fatalf("ScanOnce: %v", err)
+	}
+
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("WaitInitialScan returned false after ScanOnce completed")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitInitialScan did not unblock after ScanOnce")
+	}
+}

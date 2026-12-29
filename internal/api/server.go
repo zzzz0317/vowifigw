@@ -352,15 +352,17 @@ type socks5UpdatePayload struct {
 }
 
 type telegramSettingsPayload struct {
-	Enabled            bool                 `json:"enabled"`
-	BotToken           string               `json:"bot_token"`
-	ClearToken         bool                 `json:"clear_token"`
-	ChatID             string               `json:"chat_id"`
-	APIURL             string               `json:"api_url"`
-	IncomingSMS        bool                 `json:"incoming_sms"`
-	IncomingCall       bool                 `json:"incoming_call"`
-	Proxy              *socks5UpdatePayload `json:"proxy"`
-	ClearProxyPassword bool                 `json:"clear_proxy_password"`
+	Enabled                bool                 `json:"enabled"`
+	BotToken               string               `json:"bot_token"`
+	ClearToken             bool                 `json:"clear_token"`
+	ChatID                 string               `json:"chat_id"`
+	APIURL                 string               `json:"api_url"`
+	IncomingSMS            bool                 `json:"incoming_sms"`
+	IncomingCall           bool                 `json:"incoming_call"`
+	DisconnectAlert        *bool                `json:"disconnect_alert"`
+	AlertRepeatIntervalSec *int                 `json:"alert_repeat_interval_sec"`
+	Proxy                  *socks5UpdatePayload `json:"proxy"`
+	ClearProxyPassword     bool                 `json:"clear_proxy_password"`
 }
 
 type notificationsSettingsPayload struct {
@@ -385,6 +387,13 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if body.Notifications != nil && body.Notifications.Telegram != nil {
 		if err := config.ValidateTelegramAPIURL(body.Notifications.Telegram.APIURL); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if body.Notifications.Telegram.AlertRepeatIntervalSec != nil && *body.Notifications.Telegram.AlertRepeatIntervalSec < 0 {
+			writeErr(w, http.StatusBadRequest, s.tr(
+				"alert_repeat_interval_sec must be 0 or greater",
+				"持续未恢复告警间隔时间不能小于 0",
+			))
 			return
 		}
 	}
@@ -437,6 +446,12 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 				tg.APIURL = p.APIURL
 				tg.IncomingSMS = p.IncomingSMS
 				tg.IncomingCall = p.IncomingCall
+				if p.DisconnectAlert != nil {
+					tg.DisconnectAlert = *p.DisconnectAlert
+				}
+				if p.AlertRepeatIntervalSec != nil {
+					tg.AlertRepeatIntervalSec = *p.AlertRepeatIntervalSec
+				}
 				if p.ClearToken {
 					tg.BotToken = ""
 				} else if p.BotToken != "" {

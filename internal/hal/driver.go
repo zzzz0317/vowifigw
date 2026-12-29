@@ -27,9 +27,10 @@ type ReaderDescriptor struct {
 	VendorID    uint16 `json:"vendor_id,omitempty"`
 	ProductID   uint16 `json:"product_id,omitempty"`
 	SlotIndex   uint8  `json:"slot_index"`
-	CardPresent bool   `json:"card_present"`
-	ATRHex      string `json:"atr_hex,omitempty"`
-	Busy        bool   `json:"busy,omitempty"`
+	CardPresent    bool   `json:"card_present"`
+	ATRHex         string `json:"atr_hex,omitempty"`
+	Busy           bool   `json:"busy,omitempty"`
+	DeviceInstance string `json:"device_instance,omitempty"`
 }
 
 // CardSession represents an active powered connection to a smart card inside a reader slot.

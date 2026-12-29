@@ -342,6 +342,8 @@ type Manager struct {
 	minPINTries  int
 	actors       map[string]*ReaderActor
 	listeners    []func(Event)
+	initScanOnce sync.Once
+	initScanDone chan struct{}
 }
 
 func New(backend hal.Backend, logger *slog.Logger, pollInterval time.Duration, minPINTries int) *Manager {
@@ -357,6 +359,17 @@ func New(backend hal.Backend, logger *slog.Logger, pollInterval time.Duration, m
 		pollInterval: pollInterval,
 		minPINTries:  minPINTries,
 		actors:       make(map[string]*ReaderActor),
+		initScanDone: make(chan struct{}),
+	}
+}
+
+// WaitInitialScan blocks until the first ScanOnce completes or ctx is cancelled.
+func (m *Manager) WaitInitialScan(ctx context.Context) bool {
+	select {
+	case <-m.initScanDone:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -378,6 +391,7 @@ func (m *Manager) emit(ev Event) {
 
 // ScanOnce performs an immediate reader & card presence scan, probing newly inserted cards for ICCID/USIM identity.
 func (m *Manager) ScanOnce(ctx context.Context) ([]hal.SIMIdentity, error) {
+	defer m.initScanOnce.Do(func() { close(m.initScanDone) })
 	// Serialize scans so periodic polling, netlink hotplug events and the manual
 	// "scan bus" action cannot race and emit contradictory insert/remove events.
 	m.scanMu.Lock()
@@ -393,11 +407,16 @@ func (m *Manager) ScanOnce(ctx context.Context) ([]hal.SIMIdentity, error) {
 		seen[d.ID] = d
 	}
 
-	// 1. Reap unplugged readers
+	// 1. Reap unplugged readers (or readers that re-enumerated on the same port)
 	var removed []*ReaderActor
 	m.mu.Lock()
 	for id, act := range m.actors {
-		if _, ok := seen[id]; !ok {
+		next, ok := seen[id]
+		reEnumerated := ok &&
+			act.desc.DeviceInstance != "" &&
+			next.DeviceInstance != "" &&
+			act.desc.DeviceInstance != next.DeviceInstance
+		if !ok || reEnumerated {
 			removed = append(removed, act)
 			delete(m.actors, id)
 		}
@@ -462,7 +481,10 @@ func (m *Manager) ScanOnce(ctx context.Context) ([]hal.SIMIdentity, error) {
 			}
 			act.setIdentity(empty)
 			m.logger.Warn("SIM card removed", slog.String("slot", d.ID), slog.String("was_iccid", prev.ICCID))
-			m.emit(Event{Type: EventCardRemoved, ReaderID: d.ID, Identity: empty})
+			removedID := empty
+			removedID.ICCID = prev.ICCID
+			removedID.IMSI = prev.IMSI
+			m.emit(Event{Type: EventCardRemoved, ReaderID: d.ID, Identity: removedID})
 		} else if d.CardPresent && prev.Present && cardATRChanged(prev.ATRHex, d.ATRHex) {
 			// A card was hot-swapped without an observable empty-slot poll. ATR changed,
 			// so reset the session and probe the new card.
@@ -477,6 +499,21 @@ func (m *Manager) ScanOnce(ctx context.Context) ([]hal.SIMIdentity, error) {
 				slog.String("imsi", id.IMSI),
 			)
 			m.emit(Event{Type: EventCardUpdated, ReaderID: d.ID, Identity: id})
+		} else if d.CardPresent && prev.Present && prev.ICCID == "" && prev.Error != "" && time.Since(prev.ProbedAt) >= 3*time.Second {
+			// Transient boot-time probe failure after hotplug: drop stale session and retry safely without PIN.
+			if derr := act.DropSession(ctx); derr != nil {
+				m.logger.Debug("failed to drop session before retry probe",
+					slog.String("slot", d.ID), slog.String("err", derr.Error()))
+			}
+			id := m.probeReader(ctx, act, "")
+			if id.ICCID != "" || id.Error != prev.Error {
+				m.logger.Info("SIM card probe retried",
+					slog.String("slot", d.ID),
+					slog.String("iccid", id.ICCID),
+					slog.String("imsi", id.IMSI),
+				)
+				m.emit(Event{Type: EventCardUpdated, ReaderID: d.ID, Identity: id})
+			}
 		}
 	}
 

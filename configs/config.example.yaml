@@ -98,6 +98,8 @@ notifications:
       password: ""
     incoming_sms: true
     incoming_call: true
+    disconnect_alert: true             # Alert on SIM/reader unplug, VoWiFi/IMS disconnect, and recovery
+    alert_repeat_interval_sec: 1800    # Repeat reminder interval in seconds while still offline (0 = once only)
 
 logging:
   level: "info"                  # debug | info | warn | error

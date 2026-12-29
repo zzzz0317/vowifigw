@@ -8,24 +8,54 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zzzz0317/vowifigw/internal/config"
+	"github.com/zzzz0317/vowifigw/internal/epdg"
 	"github.com/zzzz0317/vowifigw/internal/epdg/socks5"
+	"github.com/zzzz0317/vowifigw/internal/supervisor"
 )
 
-// Dispatcher asynchronously delivers inbound SMS and incoming Call push alerts to Webhook & Telegram
-// without ever blocking the IMS or SMS protocol workers.
+type lineAlertState struct {
+	lineID              string
+	name                string
+	imsi                string
+	msisdn              string
+	online              bool
+	incidentActive      bool
+	alertSent           bool
+	incidentStartedAt   time.Time
+	lastAlertAt         time.Time
+	currentPhase        supervisor.LinePhase
+	currentReasonCode   string
+	currentReasonText   string
+	lastFaultPhase      supervisor.LinePhase
+	lastFaultReasonCode string
+	lastFaultReason     string
+	lastFaultTunnelDown bool
+}
+
+// Dispatcher asynchronously delivers inbound SMS, incoming Call, and line disconnect/recovery push alerts
+// to Webhook & Telegram without ever blocking the IMS, SMS, or supervisor workers.
 type Dispatcher struct {
-	cfgMgr *config.Manager
-	client *http.Client
-	logger *slog.Logger
+	cfgMgr         *config.Manager
+	client         *http.Client
+	logger         *slog.Logger
+	nowFn          func() time.Time
+	sendTelegramFn func(tg config.TelegramConfig, htmlText string)
+
+	alertMu           sync.Mutex
+	ctx               context.Context
+	startupGraceUntil time.Time
+	lineAlerts        map[string]*lineAlertState
 }
 
 func NewDispatcher(cfgMgr *config.Manager, logger *slog.Logger) *Dispatcher {
@@ -33,9 +63,404 @@ func NewDispatcher(cfgMgr *config.Manager, logger *slog.Logger) *Dispatcher {
 		logger = slog.Default()
 	}
 	return &Dispatcher{
-		cfgMgr: cfgMgr,
-		client: &http.Client{Timeout: 8 * time.Second},
-		logger: logger,
+		cfgMgr:     cfgMgr,
+		client:     &http.Client{Timeout: 8 * time.Second},
+		logger:     logger,
+		nowFn:      time.Now,
+		lineAlerts: make(map[string]*lineAlertState),
+	}
+}
+
+// SetContext attaches the application lifecycle context so graceful shutdown transitions
+// never emit spurious disconnect alerts.
+func (d *Dispatcher) SetContext(ctx context.Context) {
+	d.alertMu.Lock()
+	d.ctx = ctx
+	d.alertMu.Unlock()
+}
+
+func (d *Dispatcher) inStartupGraceLocked(now time.Time) bool {
+	return !d.startupGraceUntil.IsZero() && now.Before(d.startupGraceUntil)
+}
+
+func formatStartupMessage(lang string, enabledLines []config.LineConfig) string {
+	zh := lang == "zh-CN"
+	var b strings.Builder
+	if zh {
+		fmt.Fprintf(&b, "🚀 <b>VoWiFiGW 正在启动</b>\n<b>启用线路:</b> <code>%d</code>", len(enabledLines))
+	} else {
+		fmt.Fprintf(&b, "🚀 <b>VoWiFiGW Starting</b>\n<b>Enabled lines:</b> <code>%d</code>", len(enabledLines))
+	}
+	for _, l := range enabledLines {
+		label := strings.TrimSpace(l.Name)
+		if label == "" {
+			label = "Line #" + l.ID
+		}
+		if l.MSISDN != "" {
+			label += " (" + l.MSISDN + ")"
+		}
+		fmt.Fprintf(&b, "\n• <code>%s</code>", html.EscapeString(label))
+	}
+	return b.String()
+}
+
+// NotifyStartup sends a startup Telegram notification (when disconnect alerts are enabled)
+// and suppresses transient disconnect/fault alerts during grace so initial USB probing
+// and tunnel establishment do not trigger false alarms.
+func (d *Dispatcher) NotifyStartup(grace time.Duration) {
+	if d.cfgMgr == nil {
+		return
+	}
+	snap := d.cfgMgr.Snapshot()
+	tg := snap.Notifications.Telegram
+	lang := config.NormalizeLanguage(snap.Language)
+	alertsOn := telegramAlertsActive(tg)
+
+	var enabledLines []config.LineConfig
+	for _, l := range snap.Lines {
+		if l.Enabled {
+			enabledLines = append(enabledLines, l)
+		}
+	}
+
+	d.alertMu.Lock()
+	if d.ctx != nil && d.ctx.Err() != nil {
+		d.alertMu.Unlock()
+		return
+	}
+	if grace > 0 {
+		d.startupGraceUntil = d.now().Add(grace)
+	}
+	d.alertMu.Unlock()
+
+	if alertsOn {
+		d.dispatchHTML(tg, formatStartupMessage(lang, enabledLines))
+	}
+}
+
+func (d *Dispatcher) now() time.Time {
+	if d.nowFn != nil {
+		return d.nowFn()
+	}
+	return time.Now()
+}
+
+func (d *Dispatcher) dispatchHTML(tg config.TelegramConfig, htmlText string) {
+	if d.sendTelegramFn != nil {
+		d.sendTelegramFn(tg, htmlText)
+		return
+	}
+	go d.postTelegramHTML(tg, htmlText)
+}
+
+func telegramAlertsActive(tg config.TelegramConfig) bool {
+	return tg.Enabled && tg.DisconnectAlert && tg.BotToken != "" && tg.ChatID != ""
+}
+
+func updateAlertIdentity(ls *lineAlertState, name, imsi, msisdn string) {
+	if name != "" {
+		ls.name = name
+	}
+	if imsi != "" {
+		ls.imsi = imsi
+	}
+	if msisdn != "" {
+		ls.msisdn = msisdn
+	}
+}
+
+func formatAlertLineLabel(ls *lineAlertState) string {
+	label := strings.TrimSpace(ls.name)
+	if label == "" {
+		label = "Line #" + ls.lineID
+	}
+	if ls.msisdn != "" {
+		label += " (" + ls.msisdn + ")"
+	}
+	return label
+}
+
+func formatAlertStatus(phase supervisor.LinePhase, reasonCode string, tunnelDown bool) string {
+	if tunnelDown {
+		if reasonCode != "" && reasonCode != "ok" {
+			return "DOWN · " + reasonCode
+		}
+		return "DOWN"
+	}
+	if reasonCode == "ims_reg_error" {
+		return reasonCode
+	}
+	if phase != "" {
+		return string(phase)
+	}
+	if reasonCode != "" {
+		return reasonCode
+	}
+	return "UNKNOWN"
+}
+
+func formatAlertMessage(kind, lang string, ls *lineAlertState, downtime time.Duration) string {
+	zh := lang == "zh-CN"
+	lineLabel := html.EscapeString(formatAlertLineLabel(ls))
+	imsi := html.EscapeString(ls.imsi)
+
+	var b strings.Builder
+	switch kind {
+	case "recovery":
+		if zh {
+			fmt.Fprintf(&b, "✅ <b>VoWiFi 线路已恢复上线</b>\n<b>线路:</b> <code>%s</code>\n<b>状态:</b> <code>OK</code>\n<b>中断时长:</b> <code>%s</code>",
+				lineLabel, html.EscapeString(downtime.Truncate(time.Second).String()))
+		} else {
+			fmt.Fprintf(&b, "✅ <b>VoWiFi Line Recovered</b>\n<b>Line:</b> <code>%s</code>\n<b>State:</b> <code>OK</code>\n<b>Downtime:</b> <code>%s</code>",
+				lineLabel, html.EscapeString(downtime.Truncate(time.Second).String()))
+		}
+	case "repeat":
+		statusLabel := formatAlertStatus(ls.currentPhase, ls.currentReasonCode, ls.lastFaultTunnelDown && ls.currentReasonCode == ls.lastFaultReasonCode)
+		reason := strings.TrimSpace(ls.currentReasonText)
+		if (ls.currentReasonCode == "" || ls.currentReasonCode == "tunnel_setup" || ls.currentReasonCode == "registering") && ls.lastFaultReason != "" {
+			if reason != "" {
+				reason = ls.lastFaultReason + " (" + reason + ")"
+			} else {
+				reason = ls.lastFaultReason
+			}
+			statusLabel = formatAlertStatus(ls.lastFaultPhase, ls.lastFaultReasonCode, ls.lastFaultTunnelDown)
+		}
+		if reason == "" {
+			reason = ls.currentReasonCode
+		}
+		if reason == "" {
+			reason = statusLabel
+		}
+		if zh {
+			fmt.Fprintf(&b, "⏰ <b>VoWiFi 线路持续未恢复提醒</b>\n<b>线路:</b> <code>%s</code>\n<b>状态:</b> <code>%s</code>\n<b>已持续:</b> <code>%s</code>\n<b>原因:</b> %s",
+				lineLabel, html.EscapeString(statusLabel), html.EscapeString(downtime.Truncate(time.Second).String()), html.EscapeString(reason))
+		} else {
+			fmt.Fprintf(&b, "⏰ <b>VoWiFi Line Still Unrecovered</b>\n<b>Line:</b> <code>%s</code>\n<b>State:</b> <code>%s</code>\n<b>Duration:</b> <code>%s</code>\n<b>Reason:</b> %s",
+				lineLabel, html.EscapeString(statusLabel), html.EscapeString(downtime.Truncate(time.Second).String()), html.EscapeString(reason))
+		}
+	default: // "alert"
+		statusLabel := formatAlertStatus(ls.lastFaultPhase, ls.lastFaultReasonCode, ls.lastFaultTunnelDown)
+		if ls.lastFaultPhase == "" && ls.lastFaultReasonCode == "" {
+			statusLabel = formatAlertStatus(ls.currentPhase, ls.currentReasonCode, false)
+		}
+		reason := strings.TrimSpace(ls.currentReasonText)
+		if reason == "" {
+			reason = strings.TrimSpace(ls.lastFaultReason)
+		}
+		if reason == "" {
+			reason = ls.currentReasonCode
+		}
+		if reason == "" {
+			reason = statusLabel
+		}
+		if zh {
+			fmt.Fprintf(&b, "⚠️ <b>VoWiFi 线路断线/异常告警</b>\n<b>线路:</b> <code>%s</code>\n<b>状态:</b> <code>%s</code>\n<b>原因:</b> %s",
+				lineLabel, html.EscapeString(statusLabel), html.EscapeString(reason))
+		} else {
+			fmt.Fprintf(&b, "⚠️ <b>VoWiFi Line Disconnect / Fault Alert</b>\n<b>Line:</b> <code>%s</code>\n<b>State:</b> <code>%s</code>\n<b>Reason:</b> %s",
+				lineLabel, html.EscapeString(statusLabel), html.EscapeString(reason))
+		}
+	}
+	if imsi != "" {
+		fmt.Fprintf(&b, "\n<b>IMSI:</b> <code>%s</code>", imsi)
+	}
+	return b.String()
+}
+
+// ObserveLineStatus tracks per-line fault/offline incidents and dispatches immediate Telegram
+// disconnect alerts, periodic unrecovered reminders, and recovery notifications.
+func (d *Dispatcher) ObserveLineStatus(st supervisor.LineStatus) {
+	if d.cfgMgr == nil {
+		return
+	}
+	snap := d.cfgMgr.Snapshot()
+	tg := snap.Notifications.Telegram
+	lang := config.NormalizeLanguage(snap.Language)
+	alertsOn := telegramAlertsActive(tg)
+
+	name, imsi, msisdn := st.Name, st.IMSI, st.MSISDN
+	if (name == "" || imsi == "" || msisdn == "") && st.LineID != "" {
+		if l, ok := d.cfgMgr.GetLine(st.LineID); ok {
+			if name == "" {
+				name = l.Name
+			}
+			if imsi == "" {
+				imsi = l.IMSI
+			}
+			if msisdn == "" {
+				msisdn = l.MSISDN
+			}
+		}
+	}
+
+	var msgToSend string
+	d.alertMu.Lock()
+	if d.ctx != nil && d.ctx.Err() != nil {
+		d.alertMu.Unlock()
+		return
+	}
+	if d.lineAlerts == nil {
+		d.lineAlerts = make(map[string]*lineAlertState)
+	}
+	now := d.now()
+
+	if st.Phase == supervisor.PhaseStopped {
+		delete(d.lineAlerts, st.LineID)
+		d.alertMu.Unlock()
+		return
+	}
+
+	ls := d.lineAlerts[st.LineID]
+	if ls == nil {
+		ls = &lineAlertState{lineID: st.LineID}
+		d.lineAlerts[st.LineID] = ls
+	}
+	updateAlertIdentity(ls, name, imsi, msisdn)
+
+	if st.Phase == supervisor.PhaseRegistered {
+		shouldNotifyRecovery := ls.incidentActive && ls.alertSent
+		var downtime time.Duration
+		if shouldNotifyRecovery {
+			downtime = max(time.Duration(0), now.Sub(ls.incidentStartedAt))
+		}
+		ls.online = true
+		ls.incidentActive = false
+		ls.alertSent = false
+		ls.incidentStartedAt = time.Time{}
+		ls.lastAlertAt = time.Time{}
+		ls.currentPhase = st.Phase
+		ls.currentReasonCode = ""
+		ls.currentReasonText = ""
+		ls.lastFaultPhase = ""
+		ls.lastFaultReasonCode = ""
+		ls.lastFaultReason = ""
+		ls.lastFaultTunnelDown = false
+		if shouldNotifyRecovery && alertsOn {
+			msgToSend = formatAlertMessage("recovery", lang, ls, downtime)
+		}
+		d.alertMu.Unlock()
+		if msgToSend != "" {
+			d.dispatchHTML(tg, msgToSend)
+		}
+		return
+	}
+
+	isFault := st.Phase == supervisor.PhaseNoCard ||
+		st.Phase == supervisor.PhasePINProblem ||
+		st.Phase == supervisor.PhaseEPDGUnresolved ||
+		st.Phase == supervisor.PhaseError ||
+		st.ReasonCode == "ims_reg_error" ||
+		(st.Tunnel.State == epdg.StateDown && st.ReasonCode != "" && st.ReasonCode != "stopped" && st.ReasonCode != "ok") ||
+		ls.online
+
+	if !ls.incidentActive && !isFault {
+		ls.currentPhase = st.Phase
+		ls.currentReasonCode = st.ReasonCode
+		ls.currentReasonText = st.ReasonText
+		d.alertMu.Unlock()
+		return
+	}
+
+	ls.currentPhase = st.Phase
+	ls.currentReasonCode = st.ReasonCode
+	ls.currentReasonText = st.ReasonText
+	if isFault {
+		ls.lastFaultPhase = st.Phase
+		ls.lastFaultReasonCode = st.ReasonCode
+		ls.lastFaultReason = st.ReasonText
+		ls.lastFaultTunnelDown = st.Tunnel.State == epdg.StateDown
+	}
+	ls.online = false
+
+	if !ls.incidentActive {
+		ls.incidentActive = true
+		ls.incidentStartedAt = now
+		if alertsOn && !d.inStartupGraceLocked(now) {
+			ls.alertSent = true
+			ls.lastAlertAt = now
+			msgToSend = formatAlertMessage("alert", lang, ls, 0)
+		}
+	} else if !ls.alertSent {
+		if alertsOn && !d.inStartupGraceLocked(now) {
+			ls.alertSent = true
+			ls.lastAlertAt = now
+			msgToSend = formatAlertMessage("alert", lang, ls, 0)
+		}
+	} else if alertsOn && tg.AlertRepeatIntervalSec > 0 &&
+		now.Sub(ls.lastAlertAt) >= time.Duration(tg.AlertRepeatIntervalSec)*time.Second {
+		downtime := max(time.Duration(0), now.Sub(ls.incidentStartedAt))
+		ls.lastAlertAt = now
+		msgToSend = formatAlertMessage("repeat", lang, ls, downtime)
+	}
+	d.alertMu.Unlock()
+
+	if msgToSend != "" {
+		d.dispatchHTML(tg, msgToSend)
+	}
+}
+
+// CheckPendingAlerts emits repeat reminders for static unrecovered incidents (such as an unplugged reader)
+// and prunes alert state for deleted lines.
+func (d *Dispatcher) CheckPendingAlerts() {
+	if d.cfgMgr == nil {
+		return
+	}
+	snap := d.cfgMgr.Snapshot()
+	tg := snap.Notifications.Telegram
+	lang := config.NormalizeLanguage(snap.Language)
+	alertsOn := telegramAlertsActive(tg)
+	validLines := make(map[string]struct{}, len(snap.Lines))
+	for _, l := range snap.Lines {
+		validLines[l.ID] = struct{}{}
+	}
+
+	var pending []string
+	d.alertMu.Lock()
+	if d.ctx != nil && d.ctx.Err() != nil {
+		d.alertMu.Unlock()
+		return
+	}
+	now := d.now()
+	inGrace := d.inStartupGraceLocked(now)
+	repeatInterval := time.Duration(tg.AlertRepeatIntervalSec) * time.Second
+	for id, ls := range d.lineAlerts {
+		if _, ok := validLines[id]; !ok {
+			delete(d.lineAlerts, id)
+			continue
+		}
+		if !ls.incidentActive || !alertsOn || inGrace {
+			continue
+		}
+		if !ls.alertSent {
+			ls.alertSent = true
+			ls.lastAlertAt = now
+			pending = append(pending, formatAlertMessage("alert", lang, ls, 0))
+			continue
+		}
+		if tg.AlertRepeatIntervalSec > 0 && now.Sub(ls.lastAlertAt) >= repeatInterval {
+			downtime := max(time.Duration(0), now.Sub(ls.incidentStartedAt))
+			ls.lastAlertAt = now
+			pending = append(pending, formatAlertMessage("repeat", lang, ls, downtime))
+		}
+	}
+	d.alertMu.Unlock()
+
+	for _, msg := range pending {
+		d.dispatchHTML(tg, msg)
+	}
+}
+
+// RunAlertMonitor periodically checks pending unrecovered line incidents until ctx is cancelled.
+func (d *Dispatcher) RunAlertMonitor(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.CheckPendingAlerts()
+		}
 	}
 }
 
@@ -110,6 +535,14 @@ func (d *Dispatcher) postWebhook(url, secret string, payload any) {
 }
 
 func (d *Dispatcher) postTelegram(tg config.TelegramConfig, text string) {
+	d.postTelegramMessage(tg, text, "Markdown")
+}
+
+func (d *Dispatcher) postTelegramHTML(tg config.TelegramConfig, htmlText string) {
+	d.postTelegramMessage(tg, htmlText, "HTML")
+}
+
+func (d *Dispatcher) postTelegramMessage(tg config.TelegramConfig, text, parseMode string) {
 	endpoint, err := telegramSendURL(tg.APIURL, tg.BotToken)
 	if err != nil {
 		d.logger.Warn("telegram push failed", slog.String("err", err.Error()))
@@ -118,7 +551,7 @@ func (d *Dispatcher) postTelegram(tg config.TelegramConfig, text string) {
 	raw, _ := json.Marshal(map[string]any{
 		"chat_id":    tg.ChatID,
 		"text":       text,
-		"parse_mode": "Markdown",
+		"parse_mode": parseMode,
 	})
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {

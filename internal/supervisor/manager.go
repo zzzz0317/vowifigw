@@ -68,10 +68,14 @@ type SimLineWorker struct {
 	hook       OnLineHook
 	onStatus   func(LineStatus)
 
-	status     LineStatus
-	cancelFn   context.CancelFunc
-	doneCh     chan struct{}
-	activeTun  *epdg.Tunnel
+	status             LineStatus
+	cancelFn           context.CancelFunc
+	doneCh             chan struct{}
+	activeTun          *epdg.Tunnel
+	wakeCh             chan struct{}
+	unplugged          bool
+	stopping           bool
+	noCardPollInterval time.Duration
 }
 
 func NewSimLineWorker(
@@ -84,13 +88,15 @@ func NewSimLineWorker(
 ) *SimLineWorker {
 	logger := logHub.ForLine("supervisor.worker", line.ID, line.USBPortPath, line.ICCID, line.IMSI)
 	w := &SimLineWorker{
-		line:     line,
-		epdgCfg:  epdgCfg,
-		halMgr:   halMgr,
-		logHub:   logHub,
-		logger:   logger,
-		hook:     hook,
-		onStatus: onStatus,
+		line:               line,
+		epdgCfg:            epdgCfg,
+		halMgr:             halMgr,
+		logHub:             logHub,
+		logger:             logger,
+		hook:               hook,
+		onStatus:           onStatus,
+		wakeCh:             make(chan struct{}, 1),
+		noCardPollInterval: 3 * time.Second,
 		status: LineStatus{
 			LineID:      line.ID,
 			Name:        line.Name,
@@ -114,6 +120,7 @@ func (w *SimLineWorker) Start(parentCtx context.Context) {
 	}
 	ctx, cancel := context.WithCancel(parentCtx)
 	w.cancelFn = cancel
+	w.stopping = false
 	done := make(chan struct{})
 	w.doneCh = done
 	w.mu.Unlock()
@@ -128,6 +135,8 @@ func (w *SimLineWorker) Stop() {
 	done := w.doneCh
 	tun := w.activeTun
 	w.cancelFn = nil
+	w.unplugged = false
+	w.stopping = true
 	w.mu.Unlock()
 
 	if cancel != nil {
@@ -139,12 +148,107 @@ func (w *SimLineWorker) Stop() {
 	if done != nil {
 		<-done
 	}
-	w.setStatus(func(s *LineStatus) {
-		s.Phase = PhaseStopped
-		s.ReasonCode = "stopped"
-		s.ReasonText = "Stopped by user or shutdown"
-		s.IMSRegistered = false
-	})
+	w.mu.Lock()
+	w.stopping = false
+	w.status.Phase = PhaseStopped
+	w.status.ReasonCode = "stopped"
+	w.status.ReasonText = "Stopped by user or shutdown"
+	w.status.IMSRegistered = false
+	w.status.UpdatedAt = time.Now().UTC()
+	snap := w.status
+	w.mu.Unlock()
+	if w.onStatus != nil {
+		w.onStatus(snap)
+	}
+}
+
+func (w *SimLineWorker) isRunning() bool {
+	w.mu.RLock()
+	running := w.cancelFn != nil
+	w.mu.RUnlock()
+	return running
+}
+
+func (w *SimLineWorker) Wake() {
+	if w.wakeCh == nil {
+		return
+	}
+	select {
+	case w.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (w *SimLineWorker) waitWakeOrTimer(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-w.wakeCh:
+		return ctx.Err() == nil
+	case <-t.C:
+		return true
+	}
+}
+
+func (w *SimLineWorker) setNoCardStatus(reasonText string) {
+	var snap LineStatus
+	changed := false
+	w.mu.Lock()
+	if w.stopping {
+		w.mu.Unlock()
+		return
+	}
+	if w.status.Phase != PhaseNoCard ||
+		w.status.ReasonCode != "no_card" ||
+		w.status.ReasonText != reasonText ||
+		w.status.IMSRegistered {
+		w.status.Phase = PhaseNoCard
+		w.status.ReasonCode = "no_card"
+		w.status.ReasonText = reasonText
+		w.status.IMSRegistered = false
+		w.status.UpdatedAt = time.Now().UTC()
+		snap = w.status
+		changed = true
+	}
+	w.mu.Unlock()
+	if changed && w.onStatus != nil {
+		w.onStatus(snap)
+	}
+}
+
+// NotifyUnplugged tears down the active tunnel immediately without terminating runLoop,
+// keeping the worker alive to auto-reconnect as soon as the SIM or USB reader returns.
+func (w *SimLineWorker) NotifyUnplugged() {
+	w.mu.Lock()
+	if w.cancelFn == nil {
+		w.mu.Unlock()
+		return
+	}
+	w.unplugged = true
+	tun := w.activeTun
+	w.mu.Unlock()
+
+	w.logger.Warn("physical SIM/reader unplugged — tearing down affected line and waiting for hotplug reconnect (other SIMs unaffected)")
+	w.setNoCardStatus("SIM card or USB reader unplugged")
+	if tun != nil {
+		_ = tun.Close()
+	}
+	w.Wake()
+}
+
+func (w *SimLineWorker) matchesHALEvent(st LineStatus, ev halmgr.Event) bool {
+	w.mu.RLock()
+	lineICCID := w.line.ICCID
+	linePort := w.line.USBPortPath
+	w.mu.RUnlock()
+
+	if ev.Identity.ICCID != "" && lineICCID != "" {
+		return lineICCID == ev.Identity.ICCID
+	}
+	return ev.Identity.USBPortPath != "" &&
+		(st.USBPortPath == ev.Identity.USBPortPath || linePort == ev.Identity.USBPortPath)
 }
 
 func (w *SimLineWorker) Status() LineStatus {
@@ -165,6 +269,10 @@ func (w *SimLineWorker) Tunnel() *epdg.Tunnel {
 
 func (w *SimLineWorker) setStatus(mut func(*LineStatus)) {
 	w.mu.Lock()
+	if w.stopping {
+		w.mu.Unlock()
+		return
+	}
 	mut(&w.status)
 	w.status.UpdatedAt = time.Now().UTC()
 	snap := w.status
@@ -201,7 +309,14 @@ func (w *SimLineWorker) resolveAuthenticator() (hal.Authenticator, error) {
 }
 
 func (w *SimLineWorker) runLoop(ctx context.Context, done chan struct{}) {
-	defer close(done)
+	defer func() {
+		w.mu.Lock()
+		if w.doneCh == done {
+			w.cancelFn = nil
+		}
+		w.mu.Unlock()
+		close(done)
+	}()
 
 	maxAttempts := max(1, w.epdgCfg.Retry.MaxAttempts)
 	baseWait := w.epdgCfg.Retry.BaseInterval
@@ -211,6 +326,10 @@ func (w *SimLineWorker) runLoop(ctx context.Context, done chan struct{}) {
 	maxWait := w.epdgCfg.Retry.MaxInterval
 	if maxWait < baseWait {
 		maxWait = 120 * time.Second
+	}
+	pollInterval := w.noCardPollInterval
+	if pollInterval <= 0 {
+		pollInterval = 3 * time.Second
 	}
 
 	attempt := 0
@@ -228,6 +347,13 @@ func (w *SimLineWorker) runLoop(ctx context.Context, done chan struct{}) {
 		curEPDG := w.epdgCfg
 		w.mu.RUnlock()
 
+		// Drain any pending wake signal before probing so an insert event arriving
+		// after resolveAuthenticator() fails is never lost.
+		select {
+		case <-w.wakeCh:
+		default:
+		}
+
 		auth, err := w.resolveAuthenticator()
 		if err != nil {
 			if errors.Is(err, hal.ErrCardIdentityChange) {
@@ -238,16 +364,27 @@ func (w *SimLineWorker) runLoop(ctx context.Context, done chan struct{}) {
 				})
 				return
 			}
-			w.setStatus(func(s *LineStatus) {
-				s.Phase = PhaseNoCard
-				s.ReasonCode = "no_card"
-				s.ReasonText = "SIM card not present in any connected reader"
-			})
-			if !sleepCtx(ctx, 3*time.Second) {
+			w.mu.RLock()
+			unplugged := w.unplugged
+			w.mu.RUnlock()
+			reasonText := "SIM card not present in any connected reader"
+			if unplugged {
+				reasonText = "SIM card or USB reader unplugged"
+			}
+			w.setNoCardStatus(reasonText)
+			attempt = 0
+			if !w.waitWakeOrTimer(ctx, pollInterval) {
 				return
 			}
 			continue
 		}
+
+		w.mu.Lock()
+		if w.unplugged {
+			w.unplugged = false
+			attempt = 0
+		}
+		w.mu.Unlock()
 
 		attempt++
 		tunLogger := w.logHub.ForLine("epdg.tunnel", w.line.ID, w.line.USBPortPath, w.line.ICCID, w.line.IMSI)
@@ -279,6 +416,26 @@ func (w *SimLineWorker) runLoop(ctx context.Context, done chan struct{}) {
 
 		if ctx.Err() != nil {
 			return
+		}
+
+		cardMissing := errors.Is(err, hal.ErrNoCard) || errors.Is(err, hal.ErrReaderNotFound)
+		w.mu.RLock()
+		if w.unplugged {
+			cardMissing = true
+		}
+		w.mu.RUnlock()
+		if !cardMissing && err != nil {
+			if _, rerr := w.resolveAuthenticator(); errors.Is(rerr, hal.ErrNoCard) || errors.Is(rerr, hal.ErrReaderNotFound) {
+				cardMissing = true
+			}
+		}
+		if cardMissing {
+			w.mu.Lock()
+			w.unplugged = true
+			w.mu.Unlock()
+			attempt = 0
+			w.setNoCardStatus("SIM card or USB reader unplugged")
+			continue
 		}
 
 		// Reset retry counter if tunnel had actually reached CONNECTED before dropping!
@@ -334,7 +491,7 @@ func (w *SimLineWorker) runLoop(ctx context.Context, done chan struct{}) {
 			slog.Duration("backoff", backoff),
 			slog.String("reason", lastSnap.ReasonCode),
 		)
-		if !sleepCtx(ctx, backoff) {
+		if !w.waitWakeOrTimer(ctx, backoff) {
 			return
 		}
 	}
@@ -369,6 +526,13 @@ func (w *SimLineWorker) onTunnelSnapshot(ctx context.Context, auth hal.Authentic
 				s.ReasonText = "Tunnel up — registering to carrier IMS..."
 			}
 		case epdg.StateDown:
+			if w.unplugged {
+				s.Phase = PhaseNoCard
+				s.ReasonCode = "no_card"
+				s.ReasonText = "SIM card or USB reader unplugged"
+				s.IMSRegistered = false
+				return
+			}
 			if ts.ReasonCode == "proxy_config_error" {
 				s.Phase = PhaseError
 			} else if ts.ReasonCode == "epdg_unresolved" {
@@ -376,8 +540,15 @@ func (w *SimLineWorker) onTunnelSnapshot(ctx context.Context, auth hal.Authentic
 			} else if s.Phase != PhaseStopped && s.Phase != PhasePINProblem {
 				s.Phase = PhaseTunnelSetup
 			}
-			s.ReasonCode = ts.ReasonCode
-			s.ReasonText = ts.ReasonText
+			if ts.ReasonCode == "" || ts.ReasonCode == "ok" {
+				if s.ReasonCode == "" || s.ReasonCode == "ok" || s.ReasonCode == "registering" || s.ReasonCode == "tunnel_up" || s.ReasonCode == "tunnel_setup" {
+					s.ReasonCode = "tunnel_closed"
+					s.ReasonText = "ePDG tunnel closed for reconnect"
+				}
+			} else {
+				s.ReasonCode = ts.ReasonCode
+				s.ReasonText = ts.ReasonText
+			}
 			s.IMSRegistered = false
 		}
 	})
@@ -552,32 +723,55 @@ func (m *Manager) ListStatuses() []LineStatus {
 }
 
 func (m *Manager) handleHALEvent(ev halmgr.Event) {
-	if ev.Type != halmgr.EventCardRemoved && ev.Type != halmgr.EventReaderRemoved {
-		return
-	}
-	// If a card/reader was physically unplugged, immediately notify ONLY the worker bound to that ICCID or USB port!
-	m.mu.RLock()
-	var target *SimLineWorker
-	for _, w := range m.workers {
-		st := w.Status()
-		if st.Phase == PhaseStopped {
-			continue
+	switch ev.Type {
+	case halmgr.EventCardRemoved, halmgr.EventReaderRemoved:
+		// If a card/reader was physically unplugged, tear down ONLY matching active workers
+		// while keeping their runLoops alive to wait for hotplug reinsertion.
+		m.mu.RLock()
+		var targets []*SimLineWorker
+		for _, w := range m.workers {
+			st := w.Status()
+			if st.Phase == PhaseStopped {
+				continue
+			}
+			if w.matchesHALEvent(st, ev) {
+				targets = append(targets, w)
+			}
 		}
-		if (ev.Identity.ICCID != "" && w.line.ICCID == ev.Identity.ICCID) ||
-			(ev.Identity.USBPortPath != "" && st.USBPortPath == ev.Identity.USBPortPath) {
-			target = w
-			break
-		}
-	}
-	m.mu.RUnlock()
+		m.mu.RUnlock()
 
-	if target != nil {
-		target.logger.Warn("physical SIM/reader unplugged — tearing down affected line only (other SIMs unaffected)")
-		target.Stop()
-		target.setStatus(func(s *LineStatus) {
-			s.Phase = PhaseNoCard
-			s.ReasonCode = "no_card"
-			s.ReasonText = "SIM card or USB reader unplugged"
-		})
+		for _, target := range targets {
+			target.NotifyUnplugged()
+		}
+
+	case halmgr.EventCardInserted, halmgr.EventCardUpdated, halmgr.EventReaderAdded:
+		type matchItem struct {
+			worker *SimLineWorker
+			status LineStatus
+		}
+		m.mu.RLock()
+		var targets []matchItem
+		for _, w := range m.workers {
+			st := w.Status()
+			if w.matchesHALEvent(st, ev) {
+				targets = append(targets, matchItem{worker: w, status: st})
+			}
+		}
+		m.mu.RUnlock()
+
+		for _, item := range targets {
+			if item.worker.isRunning() {
+				item.worker.Wake()
+				continue
+			}
+			if (ev.Type == halmgr.EventCardInserted || ev.Type == halmgr.EventCardUpdated) &&
+				ev.Identity.Present &&
+				item.status.Phase != PhaseStopped &&
+				item.status.Phase != PhasePINProblem &&
+				item.status.ReasonCode != "card_mismatch" &&
+				item.status.ReasonCode != "proxy_config_error" {
+				item.worker.Start(m.baseCtx)
+			}
+		}
 	}
 }

@@ -695,7 +695,7 @@ func (s *Server) handleTestProxy(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
-	res := socks5.TestConnectivity(ctx, socks5.FromConfig(s5), target)
+	res := socks5.TestConnectivityLang(ctx, socks5.FromConfig(s5), target, s.currentLanguage())
 	writeJSON(w, http.StatusOK, res)
 }
 

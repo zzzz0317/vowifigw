@@ -465,7 +465,7 @@ func TestSOCKS5AuthUDPAssociateAndControlDrop(t *testing.T) {
 		Password: "wrong",
 		Timeout:  2 * time.Second,
 	})
-	if err == nil || !strings.Contains(err.Error(), "认证失败") {
+	if err == nil || !strings.Contains(err.Error(), "authentication failed") {
 		t.Fatalf("expected auth failure error, got %v", err)
 	}
 

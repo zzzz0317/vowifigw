@@ -134,10 +134,10 @@ func handshakeDeadline(ctx context.Context, timeout time.Duration) time.Time {
 func dialControl(ctx context.Context, cfg ClientConfig) (net.Conn, error) {
 	addr := strings.TrimSpace(cfg.Address)
 	if host, port, err := net.SplitHostPort(addr); addr == "" || err != nil || host == "" || port == "" {
-		return nil, &ProxyError{Msg: fmt.Sprintf("SOCKS5 代理地址无效 (%q)", cfg.Address)}
+		return nil, &ProxyError{Msg: fmt.Sprintf("invalid SOCKS5 proxy address (%q)", cfg.Address)}
 	}
 	if len(cfg.Username) > 255 || len(cfg.Password) > 255 {
-		return nil, &ProxyError{Msg: "SOCKS5 用户名或密码超过 255 字节限制"}
+		return nil, &ProxyError{Msg: "SOCKS5 username or password exceeds the 255-byte limit"}
 	}
 
 	timeout := cfg.timeout()
@@ -147,7 +147,7 @@ func dialControl(ctx context.Context, cfg ClientConfig) (net.Conn, error) {
 	}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return nil, &ProxyError{Msg: fmt.Sprintf("无法连接 SOCKS5 代理 %s", addr), Err: err}
+		return nil, &ProxyError{Msg: fmt.Sprintf("cannot connect to SOCKS5 proxy %s", addr), Err: err}
 	}
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetKeepAlive(true)
@@ -164,17 +164,17 @@ func dialControl(ctx context.Context, cfg ClientConfig) (net.Conn, error) {
 	}
 	if _, err := conn.Write(greeting); err != nil {
 		_ = conn.Close()
-		return nil, &ProxyError{Msg: "SOCKS5 握手发送失败", Err: err}
+		return nil, &ProxyError{Msg: "failed to send SOCKS5 handshake", Err: err}
 	}
 
 	var methodResp [2]byte
 	if _, err := io.ReadFull(conn, methodResp[:]); err != nil {
 		_ = conn.Close()
-		return nil, &ProxyError{Msg: "SOCKS5 握手响应失败", Err: err}
+		return nil, &ProxyError{Msg: "failed to read SOCKS5 handshake response", Err: err}
 	}
 	if methodResp[0] != socksVersion5 {
 		_ = conn.Close()
-		return nil, &ProxyError{Msg: fmt.Sprintf("服务端不是有效的 SOCKS5 协议 (VER=0x%02x)", methodResp[0])}
+		return nil, &ProxyError{Msg: fmt.Sprintf("server is not a valid SOCKS5 endpoint (VER=0x%02x)", methodResp[0])}
 	}
 
 	switch methodResp[1] {
@@ -183,7 +183,7 @@ func dialControl(ctx context.Context, cfg ClientConfig) (net.Conn, error) {
 	case authUserPass:
 		if !hasCreds {
 			_ = conn.Close()
-			return nil, &ProxyError{Msg: "SOCKS5 代理要求账号密码认证，但未提供凭据"}
+			return nil, &ProxyError{Msg: "SOCKS5 proxy requires username/password authentication, but no credentials were provided"}
 		}
 		req := make([]byte, 0, 3+len(cfg.Username)+len(cfg.Password))
 		req = append(req, 0x01, byte(len(cfg.Username)))
@@ -192,23 +192,23 @@ func dialControl(ctx context.Context, cfg ClientConfig) (net.Conn, error) {
 		req = append(req, cfg.Password...)
 		if _, err := conn.Write(req); err != nil {
 			_ = conn.Close()
-			return nil, &ProxyError{Msg: "SOCKS5 认证请求发送失败", Err: err}
+			return nil, &ProxyError{Msg: "failed to send SOCKS5 auth request", Err: err}
 		}
 		var authResp [2]byte
 		if _, err := io.ReadFull(conn, authResp[:]); err != nil {
 			_ = conn.Close()
-			return nil, &ProxyError{Msg: "SOCKS5 认证响应读取失败", Err: err}
+			return nil, &ProxyError{Msg: "failed to read SOCKS5 auth response", Err: err}
 		}
 		if (authResp[0] != 0x01 && authResp[0] != socksVersion5) || authResp[1] != 0x00 {
 			_ = conn.Close()
-			return nil, &ProxyError{Msg: fmt.Sprintf("SOCKS5 用户名或密码认证失败 (status=0x%02x)", authResp[1])}
+			return nil, &ProxyError{Msg: fmt.Sprintf("SOCKS5 username/password authentication failed (status=0x%02x)", authResp[1])}
 		}
 	case authNoAccept:
 		_ = conn.Close()
-		return nil, &ProxyError{Msg: "SOCKS5 代理拒绝了所有提供的认证方式 (0xFF)"}
+		return nil, &ProxyError{Msg: "SOCKS5 proxy rejected all offered authentication methods (0xFF)"}
 	default:
 		_ = conn.Close()
-		return nil, &ProxyError{Msg: fmt.Sprintf("SOCKS5 代理选择了不支持的认证方式 (0x%02x)", methodResp[1])}
+		return nil, &ProxyError{Msg: fmt.Sprintf("SOCKS5 proxy selected an unsupported authentication method (0x%02x)", methodResp[1])}
 	}
 
 	return conn, nil
@@ -242,7 +242,7 @@ func appendSOCKS5Addr(dst []byte, host string, port uint16) ([]byte, error) {
 
 func repError(cmd, rep byte) error {
 	if cmd == cmdUDPAssociate && rep == 0x07 {
-		return &ProxyError{Msg: "SOCKS5 代理不支持 UDP 转发 (UDP ASSOCIATE 被拒绝, REP=0x07)"}
+		return &ProxyError{Msg: "SOCKS5 proxy does not support UDP forwarding (UDP ASSOCIATE rejected, REP=0x07)"}
 	}
 	var desc string
 	switch rep {
@@ -265,16 +265,16 @@ func repError(cmd, rep byte) error {
 	default:
 		desc = fmt.Sprintf("unknown error 0x%02x", rep)
 	}
-	return &ProxyError{Msg: fmt.Sprintf("SOCKS5 命令失败 (%s, REP=0x%02x)", desc, rep)}
+	return &ProxyError{Msg: fmt.Sprintf("SOCKS5 command failed (%s, REP=0x%02x)", desc, rep)}
 }
 
 func readReplyAddr(r io.Reader, cmd byte) (net.IP, string, uint16, error) {
 	var hdr [4]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return nil, "", 0, &ProxyError{Msg: "SOCKS5 命令响应读取失败", Err: err}
+		return nil, "", 0, &ProxyError{Msg: "failed to read SOCKS5 command response", Err: err}
 	}
 	if hdr[0] != socksVersion5 {
-		return nil, "", 0, &ProxyError{Msg: fmt.Sprintf("SOCKS5 响应版本错误 (VER=0x%02x)", hdr[0])}
+		return nil, "", 0, &ProxyError{Msg: fmt.Sprintf("bad SOCKS5 response version (VER=0x%02x)", hdr[0])}
 	}
 	if hdr[1] != 0x00 {
 		return nil, "", 0, repError(cmd, hdr[1])
@@ -286,35 +286,35 @@ func readReplyAddr(r io.Reader, cmd byte) (net.IP, string, uint16, error) {
 	case atypIPv4:
 		var b4 [4]byte
 		if _, err := io.ReadFull(r, b4[:]); err != nil {
-			return nil, "", 0, &ProxyError{Msg: "SOCKS5 IPv4 BND.ADDR 读取失败", Err: err}
+			return nil, "", 0, &ProxyError{Msg: "failed to read SOCKS5 IPv4 BND.ADDR", Err: err}
 		}
 		ip = net.IP(append([]byte(nil), b4[:]...))
 	case atypIPv6:
 		var b16 [16]byte
 		if _, err := io.ReadFull(r, b16[:]); err != nil {
-			return nil, "", 0, &ProxyError{Msg: "SOCKS5 IPv6 BND.ADDR 读取失败", Err: err}
+			return nil, "", 0, &ProxyError{Msg: "failed to read SOCKS5 IPv6 BND.ADDR", Err: err}
 		}
 		ip = net.IP(append([]byte(nil), b16[:]...))
 	case atypDomain:
 		var lbuf [1]byte
 		if _, err := io.ReadFull(r, lbuf[:]); err != nil {
-			return nil, "", 0, &ProxyError{Msg: "SOCKS5 域名长度读取失败", Err: err}
+			return nil, "", 0, &ProxyError{Msg: "failed to read SOCKS5 domain length", Err: err}
 		}
 		dbuf := make([]byte, int(lbuf[0]))
 		if _, err := io.ReadFull(r, dbuf); err != nil {
-			return nil, "", 0, &ProxyError{Msg: "SOCKS5 域名 BND.ADDR 读取失败", Err: err}
+			return nil, "", 0, &ProxyError{Msg: "failed to read SOCKS5 domain BND.ADDR", Err: err}
 		}
 		host = string(dbuf)
 		if parsed := net.ParseIP(host); parsed != nil {
 			ip = parsed
 		}
 	default:
-		return nil, "", 0, &ProxyError{Msg: fmt.Sprintf("SOCKS5 响应包含不支持的 ATYP (0x%02x)", hdr[3])}
+		return nil, "", 0, &ProxyError{Msg: fmt.Sprintf("SOCKS5 response contains unsupported ATYP (0x%02x)", hdr[3])}
 	}
 
 	var pbuf [2]byte
 	if _, err := io.ReadFull(r, pbuf[:]); err != nil {
-		return nil, "", 0, &ProxyError{Msg: "SOCKS5 BND.PORT 读取失败", Err: err}
+		return nil, "", 0, &ProxyError{Msg: "failed to read SOCKS5 BND.PORT", Err: err}
 	}
 	port := binary.BigEndian.Uint16(pbuf[:])
 	return ip, host, port, nil
@@ -324,11 +324,11 @@ func readReplyAddr(r io.Reader, cmd byte) (net.IP, string, uint16, error) {
 func DialTCP(ctx context.Context, cfg ClientConfig, targetHostPort string) (net.Conn, error) {
 	host, portStr, err := net.SplitHostPort(strings.TrimSpace(targetHostPort))
 	if err != nil {
-		return nil, &ProxyError{Msg: fmt.Sprintf("目标地址格式无效 (%q)", targetHostPort), Err: err}
+		return nil, &ProxyError{Msg: fmt.Sprintf("invalid target address format (%q)", targetHostPort), Err: err}
 	}
 	portNum, err := strconv.Atoi(portStr)
 	if err != nil || portNum <= 0 || portNum > 65535 {
-		return nil, &ProxyError{Msg: fmt.Sprintf("目标端口无效 (%q)", portStr)}
+		return nil, &ProxyError{Msg: fmt.Sprintf("invalid target port (%q)", portStr)}
 	}
 
 	conn, err := dialControl(ctx, cfg)
@@ -341,11 +341,11 @@ func DialTCP(ctx context.Context, cfg ClientConfig, targetHostPort string) (net.
 	req, err = appendSOCKS5Addr(req, host, uint16(portNum))
 	if err != nil {
 		_ = conn.Close()
-		return nil, &ProxyError{Msg: "构造 SOCKS5 CONNECT 请求失败", Err: err}
+		return nil, &ProxyError{Msg: "failed to build SOCKS5 CONNECT request", Err: err}
 	}
 	if _, err := conn.Write(req); err != nil {
 		_ = conn.Close()
-		return nil, &ProxyError{Msg: "发送 SOCKS5 CONNECT 请求失败", Err: err}
+		return nil, &ProxyError{Msg: "failed to send SOCKS5 CONNECT request", Err: err}
 	}
 	if _, _, _, err := readReplyAddr(conn, cmdConnect); err != nil {
 		_ = conn.Close()
@@ -382,12 +382,12 @@ func DialUDPAssociate(ctx context.Context, cfg ClientConfig) (*PacketConn, error
 	proxyTCPAddr, ok := tcpConn.RemoteAddr().(*net.TCPAddr)
 	if !ok || proxyTCPAddr == nil {
 		_ = tcpConn.Close()
-		return nil, &ProxyError{Msg: "无法获取 SOCKS5 代理远端 TCP 地址"}
+		return nil, &ProxyError{Msg: "cannot get SOCKS5 proxy remote TCP address"}
 	}
 	proxyIP, ok := netip.AddrFromSlice(proxyTCPAddr.IP)
 	if !ok {
 		_ = tcpConn.Close()
-		return nil, &ProxyError{Msg: "SOCKS5 代理远端 IP 无效"}
+		return nil, &ProxyError{Msg: "invalid SOCKS5 proxy remote IP"}
 	}
 	proxyIP = proxyIP.Unmap()
 
@@ -400,11 +400,11 @@ func DialUDPAssociate(ctx context.Context, cfg ClientConfig) (*PacketConn, error
 	req, err = appendSOCKS5Addr(req, reqHost, 0)
 	if err != nil {
 		_ = tcpConn.Close()
-		return nil, &ProxyError{Msg: "构造 SOCKS5 UDP ASSOCIATE 请求失败", Err: err}
+		return nil, &ProxyError{Msg: "failed to build SOCKS5 UDP ASSOCIATE request", Err: err}
 	}
 	if _, err := tcpConn.Write(req); err != nil {
 		_ = tcpConn.Close()
-		return nil, &ProxyError{Msg: "发送 SOCKS5 UDP ASSOCIATE 请求失败", Err: err}
+		return nil, &ProxyError{Msg: "failed to send SOCKS5 UDP ASSOCIATE request", Err: err}
 	}
 
 	bndIP, bndHost, bndPort, err := readReplyAddr(tcpConn, cmdUDPAssociate)
@@ -414,7 +414,7 @@ func DialUDPAssociate(ctx context.Context, cfg ClientConfig) (*PacketConn, error
 	}
 	if bndPort == 0 {
 		_ = tcpConn.Close()
-		return nil, &ProxyError{Msg: "SOCKS5 UDP ASSOCIATE 返回了无效端口 0"}
+		return nil, &ProxyError{Msg: "SOCKS5 UDP ASSOCIATE returned invalid port 0"}
 	}
 
 	var relayIP netip.Addr
@@ -441,7 +441,7 @@ func DialUDPAssociate(ctx context.Context, cfg ClientConfig) (*PacketConn, error
 	udpConn, err := net.ListenUDP(bindNet, nil)
 	if err != nil {
 		_ = tcpConn.Close()
-		return nil, &ProxyError{Msg: fmt.Sprintf("绑定本地 %s 套接字失败", bindNet), Err: err}
+		return nil, &ProxyError{Msg: fmt.Sprintf("failed to bind local %s socket", bindNet), Err: err}
 	}
 
 	relayAddr := &net.UDPAddr{
@@ -670,7 +670,7 @@ func resolveHostWithServer(ctx context.Context, cfg ClientConfig, host string) (
 	if ip, err := netip.ParseAddr(trimmed); err == nil {
 		ip = ip.Unmap()
 		if !ipMatchesFamily(ip, fam) {
-			return netip.Addr{}, nil, "", &DNSError{Host: host, Msg: fmt.Sprintf("IP %s 不符合外层地址族策略 %s", ip, fam)}
+			return netip.Addr{}, nil, "", &DNSError{Host: host, Msg: fmt.Sprintf("IP %s does not match outer address family policy %s", ip, fam)}
 		}
 		return ip, []netip.Addr{ip}, "", nil
 	}
@@ -682,7 +682,7 @@ func resolveHostWithServer(ctx context.Context, cfg ClientConfig, host string) (
 
 	for _, srv := range servers {
 		if ctx.Err() != nil {
-			return netip.Addr{}, nil, "", &ProxyError{Msg: "远端 DNS 解析超时或已取消", Err: ctx.Err()}
+			return netip.Addr{}, nil, "", &ProxyError{Msg: "remote DNS resolution timed out or was canceled", Err: ctx.Err()}
 		}
 
 		conn, err := DialTCP(ctx, cfg, srv)
@@ -690,7 +690,7 @@ func resolveHostWithServer(ctx context.Context, cfg ClientConfig, host string) (
 			lastProxyErr = err
 			// Fail immediately when the proxy itself is unreachable or rejects auth.
 			var pe *ProxyError
-			if errors.As(err, &pe) && !strings.Contains(pe.Msg, "命令失败") {
+			if errors.As(err, &pe) && !strings.Contains(pe.Msg, "command failed") {
 				return netip.Addr{}, nil, "", err
 			}
 			continue
@@ -702,16 +702,16 @@ func resolveHostWithServer(ctx context.Context, cfg ClientConfig, host string) (
 		for _, qt := range qtypes {
 			ips, rcode, qerr := queryDNSOverTCP(conn, trimmed, qt)
 			if qerr != nil {
-				lastProxyErr = &ProxyError{Msg: fmt.Sprintf("通过 %s 执行远端 DNS-over-TCP 查询失败", srv), Err: qerr}
+				lastProxyErr = &ProxyError{Msg: fmt.Sprintf("remote DNS-over-TCP query via %s failed", srv), Err: qerr}
 				continue
 			}
 			gotAnyReply = true
 			if rcode == 0 {
 				collected = append(collected, ips...)
 			} else if rcode == 3 {
-				lastDNSErr = &DNSError{Host: host, Msg: fmt.Sprintf("DNS NXDOMAIN (服务器 %s)", srv)}
+				lastDNSErr = &DNSError{Host: host, Msg: fmt.Sprintf("DNS NXDOMAIN (server %s)", srv)}
 			} else {
-				lastDNSErr = &DNSError{Host: host, Msg: fmt.Sprintf("DNS 返回错误码 RCODE=%d (服务器 %s)", rcode, srv)}
+				lastDNSErr = &DNSError{Host: host, Msg: fmt.Sprintf("DNS returned error RCODE=%d (server %s)", rcode, srv)}
 			}
 		}
 		_ = conn.Close()
@@ -721,7 +721,7 @@ func resolveHostWithServer(ctx context.Context, cfg ClientConfig, host string) (
 		}
 		if gotAnyReply {
 			if lastDNSErr == nil {
-				lastDNSErr = &DNSError{Host: host, Msg: fmt.Sprintf("未查询到符合策略 %s 的 DNS 记录 (服务器 %s)", fam, srv)}
+				lastDNSErr = &DNSError{Host: host, Msg: fmt.Sprintf("no DNS record matching policy %s found (server %s)", fam, srv)}
 			}
 			return netip.Addr{}, nil, srv, lastDNSErr
 		}
@@ -733,7 +733,7 @@ func resolveHostWithServer(ctx context.Context, cfg ClientConfig, host string) (
 	if lastProxyErr != nil {
 		return netip.Addr{}, nil, "", lastProxyErr
 	}
-	return netip.Addr{}, nil, "", &ProxyError{Msg: "无可用的远端 DNS 服务器"}
+	return netip.Addr{}, nil, "", &ProxyError{Msg: "no remote DNS server available"}
 }
 
 func queryDNSOverTCP(conn net.Conn, host string, qtype uint16) ([]netip.Addr, byte, error) {
@@ -894,6 +894,17 @@ func parseDNSAddresses(pkt []byte, expectedTxID, wantType uint16) ([]netip.Addr,
 //  2. RFC 1928 UDP ASSOCIATE negotiation.
 //  3. Real UDP DNS query round-trip through the negotiated UDP relay.
 func TestConnectivity(ctx context.Context, cfg ClientConfig, targetHost string) DiagnosticResult {
+	return TestConnectivityLang(ctx, cfg, targetHost, "zh-CN")
+}
+
+// TestConnectivityLang is TestConnectivity with messages localized ("en" or "zh-CN").
+func TestConnectivityLang(ctx context.Context, cfg ClientConfig, targetHost, lang string) DiagnosticResult {
+	tr := func(en, zh string) string {
+		if lang == "zh-CN" {
+			return zh
+		}
+		return en
+	}
 	start := time.Now()
 	target := strings.TrimSpace(targetHost)
 	if target == "" {
@@ -1024,20 +1035,20 @@ func TestConnectivity(ctx context.Context, cfg ClientConfig, targetHost string) 
 
 	if !res.UDPRoundtripOK {
 		if ctx.Err() != nil {
-			res.Error = fmt.Sprintf("UDP 探测超时或已取消 (中继 %s): %v", res.RelayAddr, ctx.Err())
+			res.Error = fmt.Sprintf(tr("UDP probe timed out or was canceled (relay %s): %v", "UDP 探测超时或已取消 (中继 %s): %v"), res.RelayAddr, ctx.Err())
 		} else {
-			res.Error = fmt.Sprintf("UDP ASSOCIATE 已建立 (中继 %s)，但 UDP 往返探测超时；请检查代理服务端 UDP 防火墙/端口转发及外层网络", res.RelayAddr)
+			res.Error = fmt.Sprintf(tr("UDP ASSOCIATE established (relay %s), but the UDP round-trip probe timed out; check the proxy server's UDP firewall/port forwarding and upstream network", "UDP ASSOCIATE 已建立 (中继 %s)，但 UDP 往返探测超时；请检查代理服务端 UDP 防火墙/端口转发及外层网络"), res.RelayAddr)
 		}
 		return res
 	}
 
 	if dnsErr != nil {
 		res.OK = false
-		res.Error = fmt.Sprintf("代理 TCP 与 UDP 转发均正常 (延迟 %dms)，但目标域名 %s 解析失败: %v", res.LatencyMs, target, dnsErr)
+		res.Error = fmt.Sprintf(tr("Proxy TCP and UDP forwarding work (latency %dms), but resolving target %s failed: %v", "代理 TCP 与 UDP 转发均正常 (延迟 %dms)，但目标域名 %s 解析失败: %v"), res.LatencyMs, target, dnsErr)
 		return res
 	}
 
 	res.OK = true
-	res.Message = fmt.Sprintf("SOCKS5 TCP 与 UDP 转发均正常 (中继 %s，延迟 %dms)", res.RelayAddr, res.LatencyMs)
+	res.Message = fmt.Sprintf(tr("SOCKS5 TCP and UDP forwarding both work (relay %s, latency %dms)", "SOCKS5 TCP 与 UDP 转发均正常 (中继 %s，延迟 %dms)"), res.RelayAddr, res.LatencyMs)
 	return res
 }

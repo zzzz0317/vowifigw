@@ -49,8 +49,9 @@ type Server struct {
 	db       *store.Store
 	logHub   *logging.Hub
 	logger   *slog.Logger
-	authMgr  *auth.Manager
-	mux      *http.ServeMux
+	authMgr   *auth.Manager
+	smsSendFn func(ctx context.Context, lineID, to, body string) (store.MessageRecord, error)
+	mux       *http.ServeMux
 
 	wsMu       sync.Mutex
 	wsClients  map[*websocket.Conn]struct{}
@@ -144,6 +145,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/esim/exec", s.handleESIMExec)
 
 	s.mux.HandleFunc("GET /api/logs", s.handleQueryLogs)
+	s.mux.HandleFunc("/api/sms/send", s.handleExternalSendSMS)
 	s.mux.HandleFunc("GET /api/rss", s.handleRSS)
 	s.mux.HandleFunc("GET /api/rss.xml", s.handleRSS)
 	s.mux.HandleFunc("GET /ws", s.handleWebSocket)
@@ -367,6 +369,11 @@ type telegramSettingsPayload struct {
 	ClearProxyPassword     bool                 `json:"clear_proxy_password"`
 }
 
+type smsAPISettingsPayload struct {
+	Enabled *bool   `json:"enabled"`
+	Token   *string `json:"token"`
+}
+
 type rssSettingsPayload struct {
 	Enabled *bool   `json:"enabled"`
 	Token   *string `json:"token"`
@@ -377,6 +384,7 @@ type rssSettingsPayload struct {
 
 type notificationsSettingsPayload struct {
 	Webhook  *config.WebhookConfig    `json:"webhook"`
+	SMSAPI   *smsAPISettingsPayload   `json:"sms_api"`
 	RSS      *rssSettingsPayload      `json:"rss"`
 	Telegram *telegramSettingsPayload `json:"telegram"`
 }
@@ -394,6 +402,31 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if body.Notifications != nil && body.Notifications.SMSAPI != nil {
+		cur := s.cfgMgr.Snapshot().Notifications.SMSAPI
+		nextEnabled := cur.Enabled
+		if body.Notifications.SMSAPI.Enabled != nil {
+			nextEnabled = *body.Notifications.SMSAPI.Enabled
+		}
+		nextToken := strings.TrimSpace(cur.Token)
+		if body.Notifications.SMSAPI.Token != nil {
+			nextToken = strings.TrimSpace(*body.Notifications.SMSAPI.Token)
+		}
+		if err := config.ValidateRSSToken(nextToken); err != nil {
+			writeErr(w, http.StatusBadRequest, s.tr(
+				"API Token cannot contain whitespace or control characters (max 256 chars)",
+				"API Token 不能包含空白或控制字符（最长 256 个字符）",
+			))
+			return
+		}
+		if nextEnabled && nextToken == "" {
+			writeErr(w, http.StatusBadRequest, s.tr(
+				"API Token cannot be empty when SMS Send API is enabled",
+				"启用 API 发送短信时 API Token 不能为空",
+			))
+			return
+		}
 	}
 	if body.Notifications != nil && body.Notifications.RSS != nil {
 		cur := s.cfgMgr.Snapshot().Notifications.RSS
@@ -474,6 +507,14 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 				}
 				w.ClearSecret = false
 				n.Webhook = w
+			}
+			if p := body.Notifications.SMSAPI; p != nil {
+				if p.Enabled != nil {
+					n.SMSAPI.Enabled = *p.Enabled
+				}
+				if p.Token != nil {
+					n.SMSAPI.Token = strings.TrimSpace(*p.Token)
+				}
 			}
 			if p := body.Notifications.RSS; p != nil {
 				if p.Enabled != nil {

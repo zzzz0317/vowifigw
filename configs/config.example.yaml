@@ -86,6 +86,9 @@ notifications:
     secret: ""
     incoming_sms: true
     incoming_call: true
+  sms_api:
+    enabled: false
+    token: ""                  # Bearer token for POST /api/sms/send (Authorization: Bearer <token>)
   rss:
     enabled: false
     token: ""                  # Subscription token for /api/rss?token=<token>

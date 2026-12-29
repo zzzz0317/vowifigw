@@ -124,8 +124,14 @@ type SIPGlobalConfig struct {
 
 type NotificationsConfig struct {
 	Webhook  WebhookConfig  `yaml:"webhook" json:"webhook"`
+	SMSAPI   SMSAPIConfig   `yaml:"sms_api" json:"sms_api"`
 	RSS      RSSConfig      `yaml:"rss" json:"rss"`
 	Telegram TelegramConfig `yaml:"telegram" json:"telegram"`
+}
+
+type SMSAPIConfig struct {
+	Enabled bool   `yaml:"enabled" json:"enabled"`
+	Token   string `yaml:"token" json:"token"`
 }
 
 type RSSConfig struct {
@@ -508,6 +514,7 @@ func normalizeConfig(c *Config) {
 		c.EPDG.TunMTU = 1400
 	}
 	NormalizeSOCKS5(&c.EPDG.SOCKS5)
+	c.Notifications.SMSAPI.Token = strings.TrimSpace(c.Notifications.SMSAPI.Token)
 	c.Notifications.RSS.Token = strings.TrimSpace(c.Notifications.RSS.Token)
 	normalizeTelegramConfig(&c.Notifications.Telegram)
 	c.SIP.DefaultUserAgent = strings.TrimSpace(c.SIP.DefaultUserAgent)

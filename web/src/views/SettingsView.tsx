@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Check, CheckCircle2, Copy, Globe, KeyRound, Loader2, RefreshCw, Rss, Save, Settings as SettingsIcon, XCircle } from 'lucide-react';
+import { Check, CheckCircle2, Copy, Globe, KeyRound, Loader2, RefreshCw, Rss, Save, Send, Settings as SettingsIcon, XCircle } from 'lucide-react';
 import { apiFetch, useGatewayStore } from '../store/useGatewayStore';
 import type { ProxyTestResult, SOCKS5Config } from '../types';
 import { DEFAULT_SIP_USER_AGENT, DEVICE_PROFILE_PRESETS } from '../utils/deviceProfile';
@@ -21,6 +21,11 @@ const normalizeSettingsPayload = (next: any) => {
   next.epdg = next.epdg || {};
   next.epdg.socks5 = { ...DEFAULT_SOCKS5, ...(next.epdg.socks5 || {}) };
   next.notifications = next.notifications || {};
+  next.notifications.sms_api = {
+    enabled: false,
+    token: '',
+    ...(next.notifications.sms_api || {}),
+  };
   next.notifications.rss = {
     enabled: false,
     token: '',
@@ -71,6 +76,9 @@ export const SettingsView: React.FC = () => {
   const [savedRSS, setSavedRSS] = useState<{ enabled: boolean; token: string }>({ enabled: false, token: '' });
   const [rssErr, setRssErr] = useState('');
   const [rssCopied, setRssCopied] = useState(false);
+  const [savedSMSAPI, setSavedSMSAPI] = useState<{ enabled: boolean; token: string }>({ enabled: false, token: '' });
+  const [smsAPIErr, setSmsAPIErr] = useState('');
+  const [smsAPICopied, setSmsAPICopied] = useState(false);
   const [testingProxy, setTestingProxy] = useState(false);
   const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | null>(null);
 
@@ -79,6 +87,10 @@ export const SettingsView: React.FC = () => {
       const next = normalizeSettingsPayload(d.settings || {});
       setSettings(next);
       setRepeatIntervalInput(String(next.notifications.telegram.alert_repeat_interval_sec));
+      setSavedSMSAPI({
+        enabled: !!next.notifications.sms_api.enabled,
+        token: String(next.notifications.sms_api.token || '').trim(),
+      });
       setSavedRSS({
         enabled: !!next.notifications.rss.enabled,
         token: String(next.notifications.rss.token || '').trim(),
@@ -158,6 +170,17 @@ export const SettingsView: React.FC = () => {
     e.preventDefault();
     setSavedMsg('');
     setCredentialMsg('');
+    const smsAPI = settings.notifications.sms_api || { enabled: false, token: '' };
+    const trimmedSMSAPIToken = String(smsAPI.token || '').trim();
+    if (/\s/.test(trimmedSMSAPIToken)) {
+      setSmsAPIErr(t('settings.smsAPIErrInvalidToken'));
+      return;
+    }
+    if (smsAPI.enabled && !trimmedSMSAPIToken) {
+      setSmsAPIErr(t('settings.smsAPIErrEmptyToken'));
+      return;
+    }
+    setSmsAPIErr('');
     const rss = settings.notifications.rss || { enabled: false, token: '', sms: true, calls: true, status: true };
     const trimmedRSSToken = String(rss.token || '').trim();
     if (/\s/.test(trimmedRSSToken)) {
@@ -198,6 +221,10 @@ export const SettingsView: React.FC = () => {
             secret: webhookSecret,
             clear_secret: clearWebhookSecret,
           },
+          sms_api: {
+            enabled: !!smsAPI.enabled,
+            token: trimmedSMSAPIToken,
+          },
           rss: {
             enabled: !!rss.enabled,
             token: trimmedRSSToken,
@@ -221,6 +248,10 @@ export const SettingsView: React.FC = () => {
     const next = normalizeSettingsPayload(d.settings || {});
     setSettings(next);
     setRepeatIntervalInput(String(next.notifications.telegram.alert_repeat_interval_sec));
+    setSavedSMSAPI({
+      enabled: !!next.notifications.sms_api.enabled,
+      token: String(next.notifications.sms_api.token || '').trim(),
+    });
     setSavedRSS({
       enabled: !!next.notifications.rss.enabled,
       token: String(next.notifications.rss.token || '').trim(),
@@ -624,6 +655,139 @@ export const SettingsView: React.FC = () => {
               }
               className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100 disabled:opacity-50"
             />
+
+            {(() => {
+              const smsAPICfg = settings.notifications.sms_api || {
+                enabled: false,
+                token: '',
+              };
+              const trimmedToken = String(smsAPICfg.token || '').trim();
+              const smsAPIUnsaved =
+                !!smsAPICfg.enabled !== savedSMSAPI.enabled || trimmedToken !== savedSMSAPI.token;
+
+              const updateSMSAPI = (patch: Record<string, any>) => {
+                setSettings({
+                  ...settings,
+                  notifications: {
+                    ...settings.notifications,
+                    sms_api: { ...smsAPICfg, ...patch },
+                  },
+                });
+              };
+
+              const handleCopySMSAPIToken = async () => {
+                if (!trimmedToken) return;
+                let ok = false;
+                try {
+                  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                    await navigator.clipboard.writeText(trimmedToken);
+                    ok = true;
+                  }
+                } catch {
+                  ok = false;
+                }
+                if (!ok) {
+                  try {
+                    const ta = document.createElement('textarea');
+                    ta.value = trimmedToken;
+                    ta.style.position = 'fixed';
+                    ta.style.opacity = '0';
+                    document.body.appendChild(ta);
+                    ta.select();
+                    ok = document.execCommand('copy');
+                    document.body.removeChild(ta);
+                  } catch {
+                    ok = false;
+                  }
+                }
+                if (ok) {
+                  setSmsAPICopied(true);
+                  window.setTimeout(() => setSmsAPICopied(false), 2000);
+                }
+              };
+
+              return (
+                <div className="pt-4 mt-4 border-t border-slate-800 space-y-3">
+                  <label className="flex items-center gap-2 text-slate-200 font-medium">
+                    <input
+                      type="checkbox"
+                      checked={!!smsAPICfg.enabled}
+                      onChange={(e) => {
+                        const enabled = e.target.checked;
+                        const patch: Record<string, any> = { enabled };
+                        if (enabled && !String(smsAPICfg.token || '').trim()) {
+                          try {
+                            patch.token = generateRandomRSSToken();
+                          } catch {
+                            // Leave blank if browser crypto API is unavailable
+                          }
+                        }
+                        if (smsAPIErr) setSmsAPIErr('');
+                        updateSMSAPI(patch);
+                      }}
+                    />
+                    <Send className="w-3.5 h-3.5 text-sky-400" />
+                    {t('settings.enableSMSAPI')}
+                  </label>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-slate-400" htmlFor="sms-api-token-input">
+                        {t('settings.smsAPIToken')}
+                      </label>
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            try {
+                              updateSMSAPI({ token: generateRandomRSSToken() });
+                              if (smsAPIErr) setSmsAPIErr('');
+                            } catch {
+                              // Ignore if browser crypto API is unavailable
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] text-indigo-400 hover:text-indigo-300 transition"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          {t('settings.smsAPIGenerateToken')}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!trimmedToken}
+                          onClick={handleCopySMSAPIToken}
+                          className="inline-flex items-center gap-1 text-[11px] text-slate-300 hover:text-white transition disabled:opacity-50"
+                        >
+                          {smsAPICopied ? (
+                            <Check className="w-3 h-3 text-emerald-400" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                          {smsAPICopied ? t('settings.smsAPICopied') : t('settings.smsAPICopyToken')}
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      id="sms-api-token-input"
+                      value={smsAPICfg.token || ''}
+                      onChange={(e) => {
+                        updateSMSAPI({ token: e.target.value });
+                        if (smsAPIErr) setSmsAPIErr('');
+                      }}
+                      placeholder={t('settings.smsAPITokenPlaceholder')}
+                      className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
+                    />
+                    {smsAPIErr && <p className="text-[11px] text-rose-400 mt-1">{smsAPIErr}</p>}
+                  </div>
+
+                  <p className="text-[11px] text-slate-500 font-mono break-all">
+                    {t('settings.smsAPIHint', { origin: window.location.origin })}
+                  </p>
+                  {smsAPIUnsaved && (
+                    <p className="text-[11px] text-amber-300">{t('settings.smsAPIUnsavedHint')}</p>
+                  )}
+                </div>
+              );
+            })()}
 
             {(() => {
               const rssCfg = settings.notifications.rss || {

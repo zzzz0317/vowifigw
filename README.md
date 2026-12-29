@@ -98,8 +98,9 @@ If you prefer not to use systemd, build the project yourself and grant your curr
 
 ```bash
 make all
-sudo cp deploy/udev/99-vowifigw-ccid.rules /etc/udev/rules.d/
-sudo udevadm control --reload-rules && sudo udevadm trigger
+sudo cp deploy/udev/90-vowifigw-ccid.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules && sudo udevadm trigger --action=add --subsystem-match=usb
+[ ! -d /etc/polkit-1/rules.d ] || sudo install -m 0644 deploy/polkit/50-vowifigw-pcsc.rules /etc/polkit-1/rules.d/50-vowifigw-pcsc.rules
 sudo usermod -aG plugdev "$USER"   # log out and back in for this to take effect
 ```
 
@@ -158,7 +159,7 @@ Environment variables override values in `config.yaml`. Configuration fields not
 | `VOWIFIGW_LISTEN` | Management/WebUI listen address, e.g. `0.0.0.0:8443`. |
 | `VOWIFIGW_DATA_DIR` | Data directory for SQLite, certificates, and generated files. |
 | `VOWIFIGW_ADVERTISE_ADDR` | LAN address advertised to external SIP clients; auto-detected when empty. |
-| `VOWIFIGW_HAL_DRIVER` | Smart-card backend: `ccid` (default), `pcsc`, or `auto`. |
+| `VOWIFIGW_HAL_DRIVER` | Smart-card backend: `auto` (default; prefers userspace `ccid` and falls back per-reader to `pcsc` when claimed by `pcscd`), `ccid`, or `pcsc`. |
 | `VOWIFIGW_LANGUAGE` | WebUI language: `en` (default) or `zh-CN`. |
 | `VOWIFIGW_LOG_LEVEL` | Log level: `debug`, `info`, `warn`, or `error`. |
 | `VOWIFIGW_APDU_TRACE` | Set to `true`/`1` to print SIM APDU traces. |

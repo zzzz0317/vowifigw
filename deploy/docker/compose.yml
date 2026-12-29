@@ -20,7 +20,7 @@ services:
     environment:
       - VOWIFIGW_DATA_DIR=/data
       - VOWIFIGW_LISTEN=0.0.0.0:8443
-      - VOWIFIGW_HAL_DRIVER=ccid
+      - VOWIFIGW_HAL_DRIVER=auto
       # Optional: set a management password explicitly. If omitted, a random
       # bootstrap password is generated once and printed via "docker logs".
       # - VOWIFIGW_ADMIN_PASSWORD=replace-with-a-strong-password

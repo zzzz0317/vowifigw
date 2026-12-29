@@ -274,7 +274,7 @@ func configureAdminAuth(cfgMgr *config.Manager, logger *slog.Logger) (*auth.Mana
 // runReadersCLI provides an instant zero-pcscd reader & SIM diagnostic CLI (`vowifigw readers --driver ccid`).
 func runReadersCLI(args []string) int {
 	fs := flag.NewFlagSet("readers", flag.ExitOnError)
-	driver := fs.String("driver", "ccid", "smartcard HAL driver: ccid | pcsc | auto")
+	driver := fs.String("driver", "auto", "smartcard HAL driver: auto | ccid | pcsc")
 	pin := fs.String("pin", "", "optional SIM PIN to verify when probing")
 	trace := fs.Bool("apdu-trace", false, "print raw APDU hex exchanges")
 	_ = fs.Parse(args)
@@ -325,7 +325,7 @@ func runReadersCLI(args []string) int {
 // runIMSTestCLI tests end-to-end live carrier ePDG attach + SIP sec-agree IPsec + IMS-AKA REGISTER 200 OK (+ optional SMS listen/send)!
 func runIMSTestCLI(args []string) int {
 	fs := flag.NewFlagSet("ims-test", flag.ExitOnError)
-	driver := fs.String("driver", "ccid", "smartcard driver: ccid | pcsc | auto")
+	driver := fs.String("driver", "auto", "smartcard driver: auto | ccid | pcsc")
 	pin := fs.String("pin", "", "SIM CHV1 PIN if enabled")
 	imei := fs.String("imei", "", "15-digit IMEI (empty = random)")
 	uaFlag := fs.String("ua", "", "IMS SIP User-Agent (empty = match random IMEI or global default)")

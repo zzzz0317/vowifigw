@@ -27,8 +27,8 @@ hal:
   # Default smartcard backend:
   #   "ccid" : Pure userspace USB CCID driver via libusb/usbfs (Zero host pcscd dependency! Includes HSIC/Alcor quirks)
   #   "pcsc" : Compatible PC/SC daemon client (libpcsclite)
-  #   "auto" : Prefer "ccid", fall back to "pcsc" if USB devices are claimed by pcscd
-  driver: "ccid"
+  #   "auto" : Prefer userspace "ccid"; automatically fall back per-reader to "pcsc" when claimed by pcscd
+  driver: "auto"
   # Periodic reader/card polling interval; "0s" disables the periodic ticker
   # (startup scan, USB uevents, and manual scans in the WebUI still work).
   hotplug_poll_interval: "1500ms"

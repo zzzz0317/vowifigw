@@ -586,6 +586,7 @@ func (s *Server) handleESIMExec(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 16384)
 	var req struct {
+		ReaderID       string `json:"reader_id"`
 		ReaderName     string `json:"reader_name"`
 		AID            string `json:"aid"`
 		Operation      string `json:"operation"`
@@ -600,7 +601,11 @@ func (s *Server) handleESIMExec(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid eSIM operation request")
 		return
 	}
-	data, err := s.esimSvc.RunOperation(r.Context(), req.ReaderName, req.AID, esim.OperationRequest{
+	readerRef := strings.TrimSpace(req.ReaderID)
+	if readerRef == "" {
+		readerRef = req.ReaderName
+	}
+	data, err := s.esimSvc.RunOperation(r.Context(), readerRef, req.AID, esim.OperationRequest{
 		Operation:      req.Operation,
 		ActivationCode: req.ActivationCode,
 		ICCID:          req.ICCID,
@@ -620,7 +625,7 @@ func (s *Server) handleESIMExec(w http.ResponseWriter, r *http.Request) {
 	if s.logger != nil {
 		s.logger.Info("eSIM operation completed",
 			slog.String("operation", strings.ToLower(strings.TrimSpace(req.Operation))),
-			slog.String("reader", req.ReaderName),
+			slog.String("reader", readerRef),
 		)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": data})

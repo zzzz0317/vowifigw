@@ -275,9 +275,10 @@ func (b *USBBackend) ListReaders(_ context.Context) ([]hal.ReaderDescriptor, err
 			}
 
 			// Briefly probe GetSlotStatus (or PowerOn fallback for quirky HSIC 1d99:0016 firmware)
-			present, atrHex := b.probeSlotPresence(d, slot)
+			present, atrHex, busy := b.probeSlotPresence(d, slot)
 			rd.CardPresent = present
 			rd.ATRHex = atrHex
+			rd.Busy = busy
 			out = append(out, rd)
 		}
 	}
@@ -390,10 +391,10 @@ func (b *USBBackend) openInterface(d discoveredCCID) (*C.libusb_device_handle, *
 	return fail(fmt.Errorf("%w: USB device %s disappeared", hal.ErrReaderNotFound, d.portPath))
 }
 
-func (b *USBBackend) probeSlotPresence(d discoveredCCID, slot uint8) (bool, string) {
+func (b *USBBackend) probeSlotPresence(d discoveredCCID, slot uint8) (bool, string, bool) {
 	h, libCtx, err := b.openInterface(d)
 	if err != nil {
-		return false, ""
+		return false, "", errors.Is(err, hal.ErrReaderBusy)
 	}
 	tmp := &usbCardSession{
 		backend: b,
@@ -408,7 +409,7 @@ func (b *USBBackend) probeSlotPresence(d discoveredCCID, slot uint8) (bool, stri
 	hdr := BuildHeader(MsgPCtoRDRGetSlotStatus, 0, slot, tmp.nextSeq(), 0, 0, 0)
 	resp, err := tmp.bulkExchange(hdr, 1200)
 	if err == nil && resp.ICCStatus() != ICCStatusAbsent {
-		return true, ""
+		return true, "", false
 	}
 
 	// Quirk fix for HSIC 1d99:0016: GetSlotStatus firmware bug ALWAYS answers ICCStatusAbsent!
@@ -416,10 +417,10 @@ func (b *USBBackend) probeSlotPresence(d discoveredCCID, slot uint8) (bool, stri
 	if d.vid == VendorHSIC && d.pid == ProductHSIC {
 		if atr, perr := tmp.sendPowerOn(); perr == nil && len(atr) > 0 {
 			_, _ = tmp.bulkExchange(BuildHeader(MsgPCtoRDRIccPowerOff, 0, slot, tmp.nextSeq(), 0, 0, 0), 1000)
-			return true, strings.ToUpper(hex.EncodeToString(atr))
+			return true, strings.ToUpper(hex.EncodeToString(atr)), false
 		}
 	}
-	return false, ""
+	return false, "", false
 }
 
 func (b *USBBackend) findSiblingSession(bus, addr, ifNum uint8) *usbCardSession {
@@ -834,7 +835,7 @@ func (s *usbCardSession) transmitT0TPDU(apdu []byte) ([]byte, error) {
 		if *trailingLe != 0 && *trailingLe < le {
 			le = *trailingLe
 		}
-		getResp := []byte{0x00, 0xC0, 0x00, 0x00, le}
+		getResp := []byte{apdu[0] & 0x0F, 0xC0, 0x00, 0x00, le}
 		return s.rawXfrBlock(getResp, 0, s.backend.apduTimeout)
 	}
 	return resp, nil

@@ -1,0 +1,16 @@
+# USB CCID Smart Card Readers — rootless access for 'plugdev' & logged-in seat user.
+# Named 90-* so that when libccid (92-libccid.rules) is installed, 92-libccid.rules
+# sets GROUP="pcscd" while setfacl below still grants 'plugdev' rw ACL coexistence.
+ACTION!="add|change", GOTO="vowifigw_ccid_end"
+SUBSYSTEM!="usb", GOTO="vowifigw_ccid_end"
+ENV{DEVTYPE}!="usb_device", GOTO="vowifigw_ccid_end"
+
+ENV{ID_USB_INTERFACES}=="*:0b????:*", ENV{VOWIFIGW_CCID}="1"
+ATTR{idVendor}=="1d99", ATTR{idProduct}=="0016", ENV{VOWIFIGW_CCID}="1"
+ATTR{idVendor}=="2ce3", ATTR{idProduct}=="9563", ENV{VOWIFIGW_CCID}="1"
+ENV{VOWIFIGW_CCID}!="1", GOTO="vowifigw_ccid_end"
+
+MODE="0660", GROUP="plugdev", TAG+="uaccess"
+ENV{DEVNAME}!="", TEST=="/usr/bin/setfacl", RUN{program}+="/usr/bin/setfacl -m g:plugdev:rw $env{DEVNAME}"
+
+LABEL="vowifigw_ccid_end"

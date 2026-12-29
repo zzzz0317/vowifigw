@@ -648,6 +648,56 @@ func (m *Manager) ResolveActor(expectedICCID, usbPortPath string) (*ReaderActor,
 	return nil, hal.ErrNoCard
 }
 
+// ActorByReader locates a ReaderActor by reader ID, pcsc:-prefixed ID, exact reader
+// name, or case-insensitive substring. An empty reference picks the first reader
+// with a present card (or the first known reader otherwise).
+func (m *Manager) ActorByReader(readerRef string) (*ReaderActor, error) {
+	m.mu.RLock()
+	actors := make([]*ReaderActor, 0, len(m.actors))
+	for _, a := range m.actors {
+		actors = append(actors, a)
+	}
+	m.mu.RUnlock()
+
+	if len(actors) == 0 {
+		return nil, hal.ErrReaderNotFound
+	}
+	sort.Slice(actors, func(i, j int) bool {
+		return actors[i].desc.ID < actors[j].desc.ID
+	})
+
+	ref := strings.TrimSpace(readerRef)
+	if ref == "" {
+		for _, a := range actors {
+			if a.Identity().Present {
+				return a, nil
+			}
+		}
+		return actors[0], nil
+	}
+
+	for _, a := range actors {
+		id := a.Identity()
+		if id.ReaderID == ref || id.ReaderID == "pcsc:"+ref {
+			return a, nil
+		}
+	}
+	for _, a := range actors {
+		if strings.EqualFold(a.Identity().ReaderName, ref) {
+			return a, nil
+		}
+	}
+	lowerRef := strings.ToLower(ref)
+	for _, a := range actors {
+		id := a.Identity()
+		if strings.Contains(strings.ToLower(id.ReaderName), lowerRef) ||
+			strings.Contains(strings.ToLower(id.ReaderID), lowerRef) {
+			return a, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: %s", hal.ErrReaderNotFound, ref)
+}
+
 // BoundAuthenticator implements hal.Authenticator backed by a physical SIM via ReaderActor's atomic queue.
 type BoundAuthenticator struct {
 	mgr      *Manager

@@ -296,7 +296,7 @@ func Default() Config {
 			},
 		},
 		HAL: HALConfig{
-			Driver:              "ccid",
+			Driver:              "auto",
 			HotplugPollInterval: 1500 * time.Millisecond,
 			APDUTimeout:         5 * time.Second,
 			MinPINRetries:       2,
@@ -474,7 +474,7 @@ func normalizeConfig(c *Config) {
 	switch c.HAL.Driver {
 	case "ccid", "pcsc", "auto":
 	default:
-		c.HAL.Driver = "ccid"
+		c.HAL.Driver = "auto"
 	}
 	if c.HAL.MinPINRetries < 1 {
 		c.HAL.MinPINRetries = 2

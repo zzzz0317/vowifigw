@@ -45,7 +45,7 @@ COPY configs/config.example.yaml /app/config.example.yaml
 VOLUME ["/data"]
 ENV VOWIFIGW_DATA_DIR=/data \
     VOWIFIGW_LISTEN=0.0.0.0:8443 \
-    VOWIFIGW_HAL_DRIVER=ccid
+    VOWIFIGW_HAL_DRIVER=auto
 
 # Management HTTPS/WebUI (8443), Unified SIP UDP/TCP (5060), SIP TLS (5061), RTP range
 EXPOSE 8443/tcp 5060/udp 5060/tcp 5061/tcp

@@ -27,6 +27,7 @@ export const EsimView: React.FC = () => {
       const profRes = await apiFetch<{ data: any[] }>('/api/esim/exec', {
         method: 'POST',
         body: JSON.stringify({
+          reader_id: r,
           reader_name: card?.reader_name || '',
           aid,
           operation: 'profile_list',
@@ -46,10 +47,12 @@ export const EsimView: React.FC = () => {
     setLoading(true);
     setMsg(t('esim.downloading'));
     try {
-      const card = cards.find((c) => c.reader_id === (selectedReader || cards[0]?.reader_id));
+      const r = selectedReader || cards[0]?.reader_id || '';
+      const card = cards.find((c) => c.reader_id === r);
       await apiFetch('/api/esim/exec', {
         method: 'POST',
         body: JSON.stringify({
+          reader_id: r,
           reader_name: card?.reader_name || '',
           aid: selectedAID,
           operation: 'profile_download',

@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"log/slog"
+	"strings"
 
 	"github.com/zzzz0317/vowifigw/internal/config"
 	"github.com/zzzz0317/vowifigw/internal/hal"
@@ -33,26 +34,55 @@ func NewBackendFromConfig(cfg config.HALConfig, apduTrace bool, logger *slog.Log
 }
 
 type autoBackend struct {
-	usb    *ccid.USBBackend
-	pcsc   *pcsc.Backend
+	usb    hal.Backend
+	pcsc   hal.Backend
 	logger *slog.Logger
 }
 
 func (a *autoBackend) Name() string { return "auto(ccid+pcsc)" }
 
 func (a *autoBackend) ListReaders(ctx context.Context) ([]hal.ReaderDescriptor, error) {
-	list, err := a.usb.ListReaders(ctx)
-	if err == nil && len(list) > 0 {
-		return list, nil
+	usbList, usbErr := a.usb.ListReaders(ctx)
+
+	var usableUSB []hal.ReaderDescriptor
+	usablePorts := make(map[string]bool, len(usbList))
+	hasBusy := false
+	for _, d := range usbList {
+		if d.Busy {
+			hasBusy = true
+			continue
+		}
+		usableUSB = append(usableUSB, d)
+		if d.USBPortPath != "" {
+			usablePorts[d.USBPortPath] = true
+		}
 	}
-	if plist, perr := a.pcsc.ListReaders(ctx); perr == nil && len(plist) > 0 {
-		return plist, nil
+
+	// When userspace CCID sees at least one reader and none are claimed by
+	// another process, avoid contacting pcscd so systemd pcscd.socket is not
+	// woken up unnecessarily.
+	if usbErr == nil && len(usbList) > 0 && !hasBusy {
+		return usableUSB, nil
 	}
-	return list, err
+
+	pcscList, pcscErr := a.pcsc.ListReaders(ctx)
+	if pcscErr != nil || len(pcscList) == 0 {
+		return usbList, usbErr
+	}
+
+	merged := make([]hal.ReaderDescriptor, 0, len(usableUSB)+len(pcscList))
+	merged = append(merged, usableUSB...)
+	for _, p := range pcscList {
+		if p.USBPortPath != "" && usablePorts[p.USBPortPath] {
+			continue
+		}
+		merged = append(merged, p)
+	}
+	return merged, nil
 }
 
 func (a *autoBackend) Connect(ctx context.Context, readerID string) (hal.CardSession, error) {
-	if len(readerID) >= 5 && readerID[:5] == "pcsc:" {
+	if strings.HasPrefix(readerID, "pcsc:") {
 		return a.pcsc.Connect(ctx, readerID)
 	}
 	return a.usb.Connect(ctx, readerID)

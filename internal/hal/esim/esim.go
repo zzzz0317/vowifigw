@@ -120,7 +120,10 @@ func (s *Service) DiscoverSEs(ctx context.Context, readerID string) ([]SEDescrip
 		return []SEDescriptor{{ID: "default", Label: "eUICC"}}, nil
 	}
 
-	act, err := s.halMgr.ResolveActor(target.ICCID, target.USBPortPath)
+	act, err := s.halMgr.ActorByReader(readerID)
+	if err != nil {
+		act, err = s.halMgr.ResolveActor(target.ICCID, target.USBPortPath)
+	}
 	if err != nil {
 		return []SEDescriptor{{ID: "default", Label: "eUICC"}}, nil
 	}
@@ -368,10 +371,68 @@ func (s *Service) RunOperation(ctx context.Context, readerName, isdrAID string, 
 	rCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(rCtx, bin, args...)
-	env := os.Environ()
+	if s.halMgr == nil {
+		return runLPACProcess(rCtx, bin, args, "", readerName, isdrAID, onProgress)
+	}
+
+	act, err := s.halMgr.ActorByReader(readerName)
+	if errors.Is(err, hal.ErrReaderNotFound) {
+		_, _ = s.halMgr.ScanOnce(rCtx)
+		act, err = s.halMgr.ActorByReader(readerName)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var result any
+	execErr := act.Execute(rCtx, func(txCtx context.Context, sess hal.CardSession) error {
+		sockPath, closeBridge, berr := startPCSCBridge(txCtx, sess)
+		if berr != nil {
+			return fmt.Errorf("start in-process PC/SC bridge for lpac: %w", berr)
+		}
+		defer closeBridge()
+
+		var rerr error
+		result, rerr = runLPACProcess(txCtx, bin, args, sockPath, "", isdrAID, onProgress)
+		return rerr
+	})
+	if execErr != nil {
+		return nil, execErr
+	}
+
+	if isProfileMutation(req.Operation) {
+		_ = act.DropSession(ctx)
+		_, _ = s.halMgr.ScanOnce(ctx)
+	}
+	return result, nil
+}
+
+func isProfileMutation(op string) bool {
+	switch Operation(strings.ToLower(strings.TrimSpace(op))) {
+	case OperationProfileDownload, OperationProfileEnable, OperationProfileDisable, OperationProfileDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func runLPACProcess(ctx context.Context, bin string, args []string, sockPath, readerName, isdrAID string, onProgress func(step string, data any)) (any, error) {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	env := make([]string, 0, len(os.Environ())+4)
+	for _, entry := range os.Environ() {
+		if strings.HasPrefix(entry, "PCSCLITE_CSOCK_NAME=") ||
+			strings.HasPrefix(entry, "LPAC_APDU=") ||
+			strings.HasPrefix(entry, "LPAC_HTTP=") ||
+			strings.HasPrefix(entry, "LPAC_APDU_PCSC_DRV_NAME=") ||
+			strings.HasPrefix(entry, "LPAC_CUSTOM_ISD_R_AID=") {
+			continue
+		}
+		env = append(env, entry)
+	}
 	env = append(env, "LPAC_APDU=pcsc", "LPAC_HTTP=curl")
-	if readerName != "" {
+	if sockPath != "" {
+		env = append(env, "PCSCLITE_CSOCK_NAME="+sockPath)
+	} else if readerName != "" {
 		env = append(env, "LPAC_APDU_PCSC_DRV_NAME="+readerName)
 	}
 	if isdrAID != "" {

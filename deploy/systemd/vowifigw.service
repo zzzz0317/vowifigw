@@ -6,7 +6,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Runs cleanly without root! Requires user to be in 'plugdev' group with 99-vowifigw-ccid.rules installed.
+# Runs cleanly without root! Requires user to be in 'plugdev' group with 90-vowifigw-ccid.rules installed.
 User=vowifigw
 Group=plugdev
 SupplementaryGroups=plugdev
@@ -19,7 +19,7 @@ KillSignal=SIGTERM
 
 # Environment overrides (optional)
 Environment=VOWIFIGW_DATA_DIR=/var/lib/vowifigw
-Environment=VOWIFIGW_HAL_DRIVER=ccid
+Environment=VOWIFIGW_HAL_DRIVER=auto
 
 # Ubuntu 26.04 systemd hardening (zero CAP_NET_ADMIN / zero TUN required!)
 NoNewPrivileges=yes

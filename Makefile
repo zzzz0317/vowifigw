@@ -22,8 +22,10 @@ install-systemd: all
 	install -m 0755 $(BINARY) /usr/local/bin/vowifigw
 	[ -f /etc/vowifigw/config.yaml ] || install -m 0640 -o vowifigw -g plugdev configs/config.example.yaml /etc/vowifigw/config.yaml
 	chown -R vowifigw:plugdev /var/lib/vowifigw /etc/vowifigw
-	install -m 0644 deploy/udev/99-vowifigw-ccid.rules /etc/udev/rules.d/99-vowifigw-ccid.rules
-	udevadm control --reload-rules && udevadm trigger
+	rm -f /etc/udev/rules.d/99-vowifigw-ccid.rules
+	install -m 0644 deploy/udev/90-vowifigw-ccid.rules /etc/udev/rules.d/90-vowifigw-ccid.rules
+	udevadm control --reload-rules && udevadm trigger --action=add --subsystem-match=usb
+	[ ! -d /etc/polkit-1/rules.d ] || install -m 0644 deploy/polkit/50-vowifigw-pcsc.rules /etc/polkit-1/rules.d/50-vowifigw-pcsc.rules
 	install -m 0644 deploy/systemd/vowifigw.service /etc/systemd/system/vowifigw.service
 	systemctl daemon-reload
 	systemctl enable --now vowifigw.service

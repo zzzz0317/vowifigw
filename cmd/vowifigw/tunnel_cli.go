@@ -20,7 +20,7 @@ import (
 // Usage: ./bin/vowifigw tunnel-test [--imei <15-digit-imei>] [--pin 1234] [--epdg ...] [--cp auto] [--duration 25s]
 func runTunnelTestCLI(args []string) int {
 	fs := flag.NewFlagSet("tunnel-test", flag.ExitOnError)
-	driver := fs.String("driver", "ccid", "smartcard driver: ccid | pcsc | auto")
+	driver := fs.String("driver", "auto", "smartcard driver: auto | ccid | pcsc")
 	readerID := fs.String("reader", "", "specific reader_id (empty = first reader with a present SIM)")
 	pin := fs.String("pin", "", "SIM CHV1 PIN if enabled")
 	imei := fs.String("imei", "", "15-digit IMEI for 3GPP DEVICE_IDENTITY (empty = random)")

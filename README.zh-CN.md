@@ -98,8 +98,9 @@ sudo journalctl -u vowifigw -n 50
 
 ```bash
 make all
-sudo cp deploy/udev/99-vowifigw-ccid.rules /etc/udev/rules.d/
-sudo udevadm control --reload-rules && sudo udevadm trigger
+sudo cp deploy/udev/90-vowifigw-ccid.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules && sudo udevadm trigger --action=add --subsystem-match=usb
+[ ! -d /etc/polkit-1/rules.d ] || sudo install -m 0644 deploy/polkit/50-vowifigw-pcsc.rules /etc/polkit-1/rules.d/50-vowifigw-pcsc.rules
 sudo usermod -aG plugdev "$USER"   # 重新登录后生效
 ```
 
@@ -158,7 +159,7 @@ make clean          # 清理编译产物
 | `VOWIFIGW_LISTEN` | 管理控制台/WebUI 监听地址，例如 `0.0.0.0:8443`。 |
 | `VOWIFIGW_DATA_DIR` | 数据目录，用于存放 SQLite 数据库、证书和生成文件。 |
 | `VOWIFIGW_ADVERTISE_ADDR` | 向外部 SIP 客户端公布的局域网地址；留空时自动探测。 |
-| `VOWIFIGW_HAL_DRIVER` | 读卡后端：`ccid`（默认）、`pcsc` 或 `auto`。 |
+| `VOWIFIGW_HAL_DRIVER` | 读卡后端：`auto`（默认，优先使用用户态 `ccid`，被 `pcscd` 占用时按单读卡器自动回退至 `pcsc`）、`ccid` 或 `pcsc`。 |
 | `VOWIFIGW_LANGUAGE` | WebUI 语言：`en`（默认）或 `zh-CN`。 |
 | `VOWIFIGW_LOG_LEVEL` | 日志级别：`debug`、`info`、`warn` 或 `error`。 |
 | `VOWIFIGW_APDU_TRACE` | 设为 `true`/`1` 时打印 SIM APDU 调试信息。 |

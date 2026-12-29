@@ -28,3 +28,13 @@ export function generateRandomSIPPassword(length = 20): string {
   }
   return password;
 }
+
+export function generateRandomRSSToken(byteLength = 16): string {
+  const cryptoObj = globalThis.crypto;
+  if (!cryptoObj || typeof cryptoObj.getRandomValues !== 'function') {
+    throw new Error('Secure random number generation is unavailable in this browser');
+  }
+  const bytes = new Uint8Array(byteLength);
+  cryptoObj.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}

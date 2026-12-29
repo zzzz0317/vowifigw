@@ -123,6 +123,7 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_line_peer_ts ON messages(line_id, peer, created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_tracking ON messages(line_id, sip_call_id, rp_msg_ref);
+CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS sms_fragments (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -151,6 +152,7 @@ CREATE TABLE IF NOT EXISTS calls (
 	ended_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_calls_line_ts ON calls(line_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_calls_started_at ON calls(started_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS eap_reauth_cache (
 	imsi TEXT PRIMARY KEY,
@@ -270,6 +272,37 @@ func (s *Store) ListMessages(ctx context.Context, lineID, peer string, limit int
 			SELECT * FROM messages WHERE line_id = ? AND peer = ? ORDER BY created_at DESC, id DESC LIMIT ?
 		) sub ORDER BY created_at ASC, id ASC`,
 		lineID, peer, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []MessageRecord
+	for rows.Next() {
+		var m MessageRecord
+		var cTs, uTs int64
+		if err := rows.Scan(&m.ID, &m.LineID, &m.IMSI, &m.Direction, &m.Peer, &m.Body, &m.Status, &m.Error,
+			&m.SIPCallID, &m.RPMsgRef, &m.PartsTotal, &cTs, &uTs); err != nil {
+			return nil, err
+		}
+		m.CreatedAt = time.UnixMilli(cTs).UTC()
+		m.UpdatedAt = time.UnixMilli(uTs).UTC()
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// ListRecentMessages returns the most recent SMS messages across all lines without modifying unread flags.
+func (s *Store) ListRecentMessages(ctx context.Context, limit int) ([]MessageRecord, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, line_id, imsi, direction, peer, body, status, error, sip_call_id, rp_msg_ref, parts_total, created_at, updated_at
+		FROM messages
+		ORDER BY created_at DESC, id DESC LIMIT ?`,
+		limit,
 	)
 	if err != nil {
 		return nil, err

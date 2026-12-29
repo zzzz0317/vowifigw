@@ -144,6 +144,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/esim/exec", s.handleESIMExec)
 
 	s.mux.HandleFunc("GET /api/logs", s.handleQueryLogs)
+	s.mux.HandleFunc("GET /api/rss", s.handleRSS)
+	s.mux.HandleFunc("GET /api/rss.xml", s.handleRSS)
 	s.mux.HandleFunc("GET /ws", s.handleWebSocket)
 	s.mux.HandleFunc("GET /ws/phone", s.handleSoftphoneWS)
 	s.mux.Handle("/", webui.Handler())
@@ -365,8 +367,17 @@ type telegramSettingsPayload struct {
 	ClearProxyPassword     bool                 `json:"clear_proxy_password"`
 }
 
+type rssSettingsPayload struct {
+	Enabled *bool   `json:"enabled"`
+	Token   *string `json:"token"`
+	SMS     *bool   `json:"sms"`
+	Calls   *bool   `json:"calls"`
+	Status  *bool   `json:"status"`
+}
+
 type notificationsSettingsPayload struct {
 	Webhook  *config.WebhookConfig    `json:"webhook"`
+	RSS      *rssSettingsPayload      `json:"rss"`
 	Telegram *telegramSettingsPayload `json:"telegram"`
 }
 
@@ -383,6 +394,31 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if body.Notifications != nil && body.Notifications.RSS != nil {
+		cur := s.cfgMgr.Snapshot().Notifications.RSS
+		nextEnabled := cur.Enabled
+		if body.Notifications.RSS.Enabled != nil {
+			nextEnabled = *body.Notifications.RSS.Enabled
+		}
+		nextToken := strings.TrimSpace(cur.Token)
+		if body.Notifications.RSS.Token != nil {
+			nextToken = strings.TrimSpace(*body.Notifications.RSS.Token)
+		}
+		if err := config.ValidateRSSToken(nextToken); err != nil {
+			writeErr(w, http.StatusBadRequest, s.tr(
+				"RSS token cannot contain whitespace or control characters (max 256 chars)",
+				"订阅Token不能包含空白或控制字符（最长 256 个字符）",
+			))
+			return
+		}
+		if nextEnabled && nextToken == "" {
+			writeErr(w, http.StatusBadRequest, s.tr(
+				"RSS subscription token cannot be empty when RSS is enabled",
+				"启用 RSS 订阅时订阅Token不能为空",
+			))
+			return
+		}
 	}
 	if body.Notifications != nil && body.Notifications.Telegram != nil {
 		if err := config.ValidateTelegramAPIURL(body.Notifications.Telegram.APIURL); err != nil {
@@ -438,6 +474,23 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 				}
 				w.ClearSecret = false
 				n.Webhook = w
+			}
+			if p := body.Notifications.RSS; p != nil {
+				if p.Enabled != nil {
+					n.RSS.Enabled = *p.Enabled
+				}
+				if p.Token != nil {
+					n.RSS.Token = strings.TrimSpace(*p.Token)
+				}
+				if p.SMS != nil {
+					n.RSS.SMS = *p.SMS
+				}
+				if p.Calls != nil {
+					n.RSS.Calls = *p.Calls
+				}
+				if p.Status != nil {
+					n.RSS.Status = *p.Status
+				}
 			}
 			if p := body.Notifications.Telegram; p != nil {
 				tg := c.Notifications.Telegram

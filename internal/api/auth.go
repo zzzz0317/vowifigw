@@ -37,6 +37,8 @@ var publicManagementPaths = map[string]struct{}{
 	"/api/auth/login":   {},
 	"/api/auth/session": {},
 	"/api/health":       {},
+	"/api/rss":          {},
+	"/api/rss.xml":      {},
 }
 
 // Handler wraps the management mux with authentication, session-bound CSRF

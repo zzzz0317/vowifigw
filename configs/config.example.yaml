@@ -86,6 +86,12 @@ notifications:
     secret: ""
     incoming_sms: true
     incoming_call: true
+  rss:
+    enabled: false
+    token: ""                  # Subscription token for /api/rss?token=<token>
+    sms: true
+    calls: true
+    status: true
   telegram:
     enabled: false
     bot_token: ""

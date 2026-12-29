@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Globe, KeyRound, Loader2, Save, Settings as SettingsIcon, XCircle } from 'lucide-react';
+import { Check, CheckCircle2, Copy, Globe, KeyRound, Loader2, RefreshCw, Rss, Save, Settings as SettingsIcon, XCircle } from 'lucide-react';
 import { apiFetch, useGatewayStore } from '../store/useGatewayStore';
 import type { ProxyTestResult, SOCKS5Config } from '../types';
 import { DEFAULT_SIP_USER_AGENT, DEVICE_PROFILE_PRESETS } from '../utils/deviceProfile';
+import { generateRandomRSSToken } from '../utils/secureRandom';
 import { CredentialsModal } from './CredentialsModal';
 import { useT } from '../i18n/useT';
 import { SUPPORTED_LANGUAGES, normalizeLanguage, translate } from '../i18n/translations';
@@ -20,6 +21,14 @@ const normalizeSettingsPayload = (next: any) => {
   next.epdg = next.epdg || {};
   next.epdg.socks5 = { ...DEFAULT_SOCKS5, ...(next.epdg.socks5 || {}) };
   next.notifications = next.notifications || {};
+  next.notifications.rss = {
+    enabled: false,
+    token: '',
+    sms: true,
+    calls: true,
+    status: true,
+    ...(next.notifications.rss || {}),
+  };
   next.notifications.telegram = {
     disconnect_alert: true,
     alert_repeat_interval_sec: 1800,
@@ -59,6 +68,9 @@ export const SettingsView: React.FC = () => {
   const [clearTelegramProxyPassword, setClearTelegramProxyPassword] = useState(false);
   const [repeatIntervalInput, setRepeatIntervalInput] = useState('1800');
   const [telegramAlertErr, setTelegramAlertErr] = useState('');
+  const [savedRSS, setSavedRSS] = useState<{ enabled: boolean; token: string }>({ enabled: false, token: '' });
+  const [rssErr, setRssErr] = useState('');
+  const [rssCopied, setRssCopied] = useState(false);
   const [testingProxy, setTestingProxy] = useState(false);
   const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | null>(null);
 
@@ -67,6 +79,10 @@ export const SettingsView: React.FC = () => {
       const next = normalizeSettingsPayload(d.settings || {});
       setSettings(next);
       setRepeatIntervalInput(String(next.notifications.telegram.alert_repeat_interval_sec));
+      setSavedRSS({
+        enabled: !!next.notifications.rss.enabled,
+        token: String(next.notifications.rss.token || '').trim(),
+      });
       setDetectedIP(d.detected_ipv4 || '');
     });
   }, []);
@@ -142,6 +158,17 @@ export const SettingsView: React.FC = () => {
     e.preventDefault();
     setSavedMsg('');
     setCredentialMsg('');
+    const rss = settings.notifications.rss || { enabled: false, token: '', sms: true, calls: true, status: true };
+    const trimmedRSSToken = String(rss.token || '').trim();
+    if (/\s/.test(trimmedRSSToken)) {
+      setRssErr(t('settings.rssErrInvalidToken'));
+      return;
+    }
+    if (rss.enabled && !trimmedRSSToken) {
+      setRssErr(t('settings.rssErrEmptyToken'));
+      return;
+    }
+    setRssErr('');
     const trimmedRepeat = repeatIntervalInput.trim();
     const parsedRepeatSec = trimmedRepeat === '' ? 1800 : Number(trimmedRepeat);
     if (!Number.isInteger(parsedRepeatSec) || parsedRepeatSec < 0) {
@@ -171,6 +198,13 @@ export const SettingsView: React.FC = () => {
             secret: webhookSecret,
             clear_secret: clearWebhookSecret,
           },
+          rss: {
+            enabled: !!rss.enabled,
+            token: trimmedRSSToken,
+            sms: !!rss.sms,
+            calls: !!rss.calls,
+            status: !!rss.status,
+          },
           telegram: {
             ...settings.notifications.telegram,
             bot_token: botToken,
@@ -187,6 +221,10 @@ export const SettingsView: React.FC = () => {
     const next = normalizeSettingsPayload(d.settings || {});
     setSettings(next);
     setRepeatIntervalInput(String(next.notifications.telegram.alert_repeat_interval_sec));
+    setSavedRSS({
+      enabled: !!next.notifications.rss.enabled,
+      token: String(next.notifications.rss.token || '').trim(),
+    });
     setSocks5Password('');
     setClearSocks5Password(false);
     setWebhookSecret('');
@@ -586,6 +624,181 @@ export const SettingsView: React.FC = () => {
               }
               className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100 disabled:opacity-50"
             />
+
+            {(() => {
+              const rssCfg = settings.notifications.rss || {
+                enabled: false,
+                token: '',
+                sms: true,
+                calls: true,
+                status: true,
+              };
+              const trimmedToken = String(rssCfg.token || '').trim();
+              const rssURL = trimmedToken
+                ? `${window.location.origin}/api/rss?token=${encodeURIComponent(trimmedToken)}`
+                : '';
+              const rssUnsaved =
+                !!rssCfg.enabled !== savedRSS.enabled || trimmedToken !== savedRSS.token;
+
+              const updateRSS = (patch: Record<string, any>) => {
+                setSettings({
+                  ...settings,
+                  notifications: {
+                    ...settings.notifications,
+                    rss: { ...rssCfg, ...patch },
+                  },
+                });
+              };
+
+              const handleCopyRSSLink = async () => {
+                if (!rssURL) return;
+                let ok = false;
+                try {
+                  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                    await navigator.clipboard.writeText(rssURL);
+                    ok = true;
+                  }
+                } catch {
+                  ok = false;
+                }
+                if (!ok) {
+                  try {
+                    const ta = document.createElement('textarea');
+                    ta.value = rssURL;
+                    ta.style.position = 'fixed';
+                    ta.style.opacity = '0';
+                    document.body.appendChild(ta);
+                    ta.select();
+                    ok = document.execCommand('copy');
+                    document.body.removeChild(ta);
+                  } catch {
+                    ok = false;
+                  }
+                }
+                if (ok) {
+                  setRssCopied(true);
+                  window.setTimeout(() => setRssCopied(false), 2000);
+                }
+              };
+
+              return (
+                <div className="pt-4 mt-4 border-t border-slate-800 space-y-3">
+                  <label className="flex items-center gap-2 text-slate-200 font-medium">
+                    <input
+                      type="checkbox"
+                      checked={!!rssCfg.enabled}
+                      onChange={(e) => {
+                        const enabled = e.target.checked;
+                        const patch: Record<string, any> = { enabled };
+                        if (enabled && !String(rssCfg.token || '').trim()) {
+                          try {
+                            patch.token = generateRandomRSSToken();
+                          } catch {
+                            // Leave blank if browser crypto API is unavailable
+                          }
+                        }
+                        if (rssErr) setRssErr('');
+                        updateRSS(patch);
+                      }}
+                    />
+                    <Rss className="w-3.5 h-3.5 text-amber-400" />
+                    {t('settings.enableRSS')}
+                  </label>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-slate-400" htmlFor="rss-token-input">
+                        {t('settings.rssToken')}
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          try {
+                            updateRSS({ token: generateRandomRSSToken() });
+                            if (rssErr) setRssErr('');
+                          } catch {
+                            // Ignore if browser crypto API is unavailable
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 text-[11px] text-indigo-400 hover:text-indigo-300 transition"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        {t('settings.rssGenerateToken')}
+                      </button>
+                    </div>
+                    <input
+                      id="rss-token-input"
+                      value={rssCfg.token || ''}
+                      onChange={(e) => {
+                        updateRSS({ token: e.target.value });
+                        if (rssErr) setRssErr('');
+                      }}
+                      placeholder={t('settings.rssTokenPlaceholder')}
+                      className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
+                    />
+                    {rssErr && <p className="text-[11px] text-rose-400 mt-1">{rssErr}</p>}
+                  </div>
+
+                  <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-3 space-y-2">
+                    <div className="text-slate-400">{t('settings.rssItemsLabel')}</div>
+                    <div className="flex flex-wrap gap-x-4 gap-y-2">
+                      <label className="flex items-center gap-1.5 text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={!!rssCfg.sms}
+                          onChange={(e) => updateRSS({ sms: e.target.checked })}
+                        />
+                        {t('settings.rssSMS')}
+                      </label>
+                      <label className="flex items-center gap-1.5 text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={!!rssCfg.calls}
+                          onChange={(e) => updateRSS({ calls: e.target.checked })}
+                        />
+                        {t('settings.rssCalls')}
+                      </label>
+                      <label className="flex items-center gap-1.5 text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={!!rssCfg.status}
+                          onChange={(e) => updateRSS({ status: e.target.checked })}
+                        />
+                        {t('settings.rssStatus')}
+                      </label>
+                    </div>
+                    <p className="text-[11px] text-slate-500">{t('settings.rssStatusHint')}</p>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center gap-2">
+                      <input
+                        readOnly
+                        value={rssURL}
+                        placeholder={`${window.location.origin}/api/rss?token=...`}
+                        className="flex-1 min-w-0 rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-[11px] text-slate-300"
+                      />
+                      <button
+                        type="button"
+                        disabled={!rssURL}
+                        onClick={handleCopyRSSLink}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-100 transition disabled:opacity-50 shrink-0"
+                      >
+                        {rssCopied ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        {rssCopied ? t('settings.rssCopied') : t('settings.rssCopyLink')}
+                      </button>
+                    </div>
+                    {rssUnsaved && (
+                      <p className="text-[11px] text-amber-300">{t('settings.rssUnsavedHint')}</p>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
 
           <div className="space-y-2">

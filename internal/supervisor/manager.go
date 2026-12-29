@@ -599,21 +599,34 @@ type Manager struct {
 	hook      OnLineHook
 	workers   map[string]*SimLineWorker
 	listeners []func(LineStatus)
+	startedAt time.Time
 }
 
 func NewManager(baseCtx context.Context, cfgMgr *config.Manager, halMgr *halmgr.Manager, logHub *logging.Hub, hook OnLineHook) *Manager {
 	m := &Manager{
-		baseCtx: baseCtx,
-		cfgMgr:  cfgMgr,
-		halMgr:  halMgr,
-		logHub:  logHub,
-		hook:    hook,
-		workers: make(map[string]*SimLineWorker),
+		baseCtx:   baseCtx,
+		cfgMgr:    cfgMgr,
+		halMgr:    halMgr,
+		logHub:    logHub,
+		hook:      hook,
+		workers:   make(map[string]*SimLineWorker),
+		startedAt: time.Now().UTC(),
 	}
 	if halMgr != nil {
 		halMgr.OnEvent(m.handleHALEvent)
 	}
 	return m
+}
+
+// StartedAt returns the UTC timestamp when this supervisor Manager was created.
+func (m *Manager) StartedAt() time.Time {
+	m.mu.RLock()
+	ts := m.startedAt
+	m.mu.RUnlock()
+	if ts.IsZero() {
+		return time.Now().UTC()
+	}
+	return ts
 }
 
 func (m *Manager) OnLineStatus(cb func(LineStatus)) {
@@ -702,6 +715,10 @@ func (m *Manager) ListStatuses() []LineStatus {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
+	fallbackAt := m.startedAt
+	if fallbackAt.IsZero() {
+		fallbackAt = time.Now().UTC()
+	}
 	out := make([]LineStatus, 0, len(snap.Lines))
 	for _, l := range snap.Lines {
 		if w, ok := m.workers[l.ID]; ok {
@@ -715,7 +732,7 @@ func (m *Manager) ListStatuses() []LineStatus {
 				MSISDN:      l.MSISDN,
 				USBPortPath: l.USBPortPath,
 				Phase:       PhaseStopped,
-				UpdatedAt:   time.Now().UTC(),
+				UpdatedAt:   fallbackAt,
 			})
 		}
 	}

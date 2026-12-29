@@ -124,7 +124,16 @@ type SIPGlobalConfig struct {
 
 type NotificationsConfig struct {
 	Webhook  WebhookConfig  `yaml:"webhook" json:"webhook"`
+	RSS      RSSConfig      `yaml:"rss" json:"rss"`
 	Telegram TelegramConfig `yaml:"telegram" json:"telegram"`
+}
+
+type RSSConfig struct {
+	Enabled bool   `yaml:"enabled" json:"enabled"`
+	Token   string `yaml:"token" json:"token"`
+	SMS     bool   `yaml:"sms" json:"sms"`
+	Calls   bool   `yaml:"calls" json:"calls"`
+	Status  bool   `yaml:"status" json:"status"`
 }
 
 type WebhookConfig struct {
@@ -344,6 +353,7 @@ func Default() Config {
 		},
 		Notifications: NotificationsConfig{
 			Webhook: WebhookConfig{IncomingSMS: true, IncomingCall: true},
+			RSS:     RSSConfig{SMS: true, Calls: true, Status: true},
 			Telegram: TelegramConfig{
 				APIURL:                 DefaultTelegramAPIURL,
 				Proxy:                  SOCKS5Config{IPFamily: "prefer_ipv4"},
@@ -498,6 +508,7 @@ func normalizeConfig(c *Config) {
 		c.EPDG.TunMTU = 1400
 	}
 	NormalizeSOCKS5(&c.EPDG.SOCKS5)
+	c.Notifications.RSS.Token = strings.TrimSpace(c.Notifications.RSS.Token)
 	normalizeTelegramConfig(&c.Notifications.Telegram)
 	c.SIP.DefaultUserAgent = strings.TrimSpace(c.SIP.DefaultUserAgent)
 	if c.SIP.DefaultUserAgent == "" {
@@ -543,6 +554,23 @@ func NormalizeSOCKS5(s *SOCKS5Config) {
 		}
 	}
 	s.HasPassword = s.Password != ""
+}
+
+// ValidateRSSToken accepts an empty token (checked against Enabled at save time)
+// or a non-whitespace, printable token up to 256 bytes.
+func ValidateRSSToken(token string) error {
+	if token == "" {
+		return nil
+	}
+	if len(token) > 256 {
+		return fmt.Errorf("rss token exceeds maximum length of 256 bytes")
+	}
+	for _, r := range token {
+		if r <= 0x20 || r == 0x7f {
+			return fmt.Errorf("rss token cannot contain whitespace or control characters")
+		}
+	}
+	return nil
 }
 
 // ValidateTelegramAPIURL accepts an empty URL (meaning the public Bot API) or

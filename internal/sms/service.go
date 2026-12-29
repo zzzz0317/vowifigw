@@ -24,9 +24,25 @@ type inflightPart struct {
 	TotalParts int
 }
 
+type apiSourceCtxKey struct{}
+
+// WithAPISource marks an outbound SMS context as originating from the external HTTP SMS API.
+func WithAPISource(ctx context.Context) context.Context {
+	return context.WithValue(ctx, apiSourceCtxKey{}, true)
+}
+
+func isAPISource(ctx context.Context) bool {
+	v, _ := ctx.Value(apiSourceCtxKey{}).(bool)
+	return v
+}
+
 type messageTracker struct {
 	MessageID  int64
 	LineID     string
+	Line       config.LineConfig
+	Peer       string
+	Body       string
+	FromAPI    bool
 	TotalParts int
 	AckedParts int
 	Failed     bool
@@ -37,9 +53,10 @@ type messageTracker struct {
 //   - P-Asserted-Identity + P-CSCF pinned socket MT `RP-ACK` delivery (eliminates carrier backlog re-pushes!)
 //   - Automatic outbound long-SMS UDH splitting and exact `(LineID, In-Reply-To Call-ID, RP-Ref)` delivery report correlation!
 type Engine struct {
-	db      *store.Store
-	logger  *slog.Logger
-	onEvent func(lineID string, rec store.MessageRecord)
+	db           *store.Store
+	logger       *slog.Logger
+	onEvent      func(lineID string, rec store.MessageRecord)
+	onAPIFailure func(line config.LineConfig, to, body, reason string)
 
 	rpSeq     atomic.Uint32
 	concatSeq atomic.Uint32
@@ -64,6 +81,13 @@ func NewEngine(db *store.Store, logger *slog.Logger, onEvent func(lineID string,
 		trackers: make(map[int64]*messageTracker),
 		timers:   make(map[string]*time.Timer),
 	}
+}
+
+// SetOnAPIFailure registers a callback invoked when an async SMSC RP-ERROR rejects an API-originated SMS.
+func (e *Engine) SetOnAPIFailure(fn func(line config.LineConfig, to, body, reason string)) {
+	e.mu.Lock()
+	e.onAPIFailure = fn
+	e.mu.Unlock()
 }
 
 // SendMOSMS encodes an arbitrary UTF-8 SMS (splitting into UDH multi-part RP-DATAs if long),
@@ -108,6 +132,10 @@ func (e *Engine) SendMOSMS(ctx context.Context, line config.LineConfig, imsClien
 	tr := &messageTracker{
 		MessageID:  rec.ID,
 		LineID:     line.ID,
+		Line:       line,
+		Peer:       toNumber,
+		Body:       bodyText,
+		FromAPI:    isAPISource(ctx),
 		TotalParts: len(rpPayloads),
 	}
 	e.trackers[rec.ID] = tr
@@ -165,6 +193,10 @@ func (e *Engine) SendMOSMS(ctx context.Context, line config.LineConfig, imsClien
 			} else if resp != nil {
 				errDetail = fmt.Sprintf("SIP %d %s", resp.StatusCode, resp.Reason)
 			}
+			e.mu.Lock()
+			tr.Failed = true
+			delete(e.trackers, rec.ID)
+			e.mu.Unlock()
 			_ = e.db.UpdateMessageStatus(ctx, rec.ID, "failed", errDetail)
 			rec.Status = "failed"
 			rec.Error = errDetail
@@ -394,6 +426,10 @@ func (e *Engine) handleSubmitReport(ctx context.Context, lineID string, req *ua.
 	var finalStatus string
 	var finalErr string
 	var msgID int64
+	var notifyAPIFail bool
+	var failLine config.LineConfig
+	var failTo, failBody string
+	var apiFailCB func(config.LineConfig, string, string, string)
 
 	if part != nil {
 		delete(e.byCallID, lineID+"|cid|"+part.CallID)
@@ -401,6 +437,13 @@ func (e *Engine) handleSubmitReport(ctx context.Context, lineID string, req *ua.
 		msgID = part.MessageID
 		if tr := e.trackers[msgID]; tr != nil {
 			if !rep.Success {
+				if tr.FromAPI && !tr.Failed {
+					notifyAPIFail = true
+					failLine = tr.Line
+					failTo = tr.Peer
+					failBody = tr.Body
+					apiFailCB = e.onAPIFailure
+				}
 				tr.Failed = true
 				finalStatus = "failed"
 				finalErr = fmt.Sprintf("SMSC rejected SMS: %s (RP-Cause %d)", rep.Reason, rep.Cause)
@@ -427,6 +470,9 @@ func (e *Engine) handleSubmitReport(ctx context.Context, lineID string, req *ua.
 				Error:     finalErr,
 				UpdatedAt: time.Now().UTC(),
 			})
+		}
+		if notifyAPIFail && apiFailCB != nil {
+			apiFailCB(failLine, failTo, failBody, finalErr)
 		}
 		return
 	}

@@ -17,6 +17,7 @@ import (
 	"github.com/zzzz0317/vowifigw/internal/config"
 	"github.com/zzzz0317/vowifigw/internal/ims"
 	"github.com/zzzz0317/vowifigw/internal/logging"
+	"github.com/zzzz0317/vowifigw/internal/notify"
 	"github.com/zzzz0317/vowifigw/internal/store"
 )
 
@@ -205,4 +206,154 @@ func TestExternalSendSMSAPI(t *testing.T) {
 	if !resp.OK || resp.LineID != "1" || resp.IMSI != "234101234567890" || resp.Message.ID != 42 || resp.Message.Status != "sent" {
 		t.Fatalf("unexpected success payload: %+v", resp)
 	}
+}
+
+func TestExternalSendSMSAPITelegramFailureAlerts(t *testing.T) {
+	tgTextCh := make(chan string, 16)
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Text string `json:"text"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		tgTextCh <- body.Text
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(tgSrv.Close)
+
+	s, cfgMgr := newSMSAPITestServer(t)
+	disp := notify.NewDispatcher(cfgMgr, s.logHub.WithModule("notify.test"))
+	s.SetNotifier(disp)
+
+	cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Language = "zh-CN"
+		c.Notifications.SMSAPI = config.SMSAPIConfig{
+			Enabled: true,
+			Token:   "valid-api-token",
+		}
+		c.Notifications.Telegram = config.TelegramConfig{
+			Enabled:         true,
+			BotToken:        "123:tok",
+			ChatID:          "999",
+			APIURL:          tgSrv.URL,
+			DisconnectAlert: true,
+		}
+	})
+	if _, err := cfgMgr.UpsertLine(config.LineConfig{
+		ID:          "1",
+		Name:        "UK Line",
+		Enabled:     true,
+		IMSI:        "234101234567890",
+		MSISDN:      "+447700900001",
+		SMSC:        "+447802000332",
+		SIPAccounts: []config.SIPAccount{{Username: "sim1", Password: "secret-password-1"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := s.Handler()
+	doReq := func(method, target, authHdr, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		if authHdr != "" {
+			req.Header.Set("Authorization", authHdr)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	waitAlert := func(wantSubstr ...string) string {
+		t.Helper()
+		select {
+		case msg := <-tgTextCh:
+			for _, sub := range wantSubstr {
+				if !strings.Contains(msg, sub) {
+					t.Fatalf("telegram alert missing %q:\n%s", sub, msg)
+				}
+			}
+			return msg
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for telegram alert containing %v", wantSubstr)
+			return ""
+		}
+	}
+
+	assertNoAlert := func(label string) {
+		t.Helper()
+		select {
+		case msg := <-tgTextCh:
+			t.Fatalf("unexpected telegram alert for %s:\n%s", label, msg)
+		case <-time.After(120 * time.Millisecond):
+		}
+	}
+
+	// Missing, wrong, query-param token (401), GET with wrong token (405), and successful POST (200) must NOT alert.
+	for _, tc := range []struct {
+		label  string
+		method string
+		target string
+		auth   string
+		want   int
+	}{
+		{"missing token", http.MethodPost, "/api/sms/send", "", http.StatusUnauthorized},
+		{"wrong bearer", http.MethodPost, "/api/sms/send", "Bearer wrong-token", http.StatusUnauthorized},
+		{"query token", http.MethodPost, "/api/sms/send?token=valid-api-token", "", http.StatusUnauthorized},
+		{"GET wrong token", http.MethodGet, "/api/sms/send", "Bearer wrong-token", http.StatusMethodNotAllowed},
+	} {
+		rec := doReq(tc.method, tc.target, tc.auth, `{"imsi":"234101234567890","to":"+447700900123","body":"hi"}`)
+		if rec.Code != tc.want {
+			t.Fatalf("%s status=%d, want %d", tc.label, rec.Code, tc.want)
+		}
+	}
+	s.smsSendFn = func(_ context.Context, lineID, to, body string) (store.MessageRecord, error) {
+		return store.MessageRecord{ID: 1, LineID: lineID, Peer: to, Body: body, Status: "sent"}, nil
+	}
+	if rec := doReq(http.MethodPost, "/api/sms/send", "Bearer valid-api-token", `{"imsi":"234101234567890","to":"+447700900123","body":"ok"}`); rec.Code != http.StatusOK {
+		t.Fatalf("success POST status=%d, want 200", rec.Code)
+	}
+	assertNoAlert("unauthorized / wrong-token GET / success")
+
+	// Valid token + invalid JSON (400) -> alert.
+	if rec := doReq(http.MethodPost, "/api/sms/send", "Bearer valid-api-token", `{bad`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid json status=%d, want 400", rec.Code)
+	}
+	waitAlert("HTTP 400", "invalid json body")
+
+	// Valid token + unknown IMSI (404) -> alert.
+	if rec := doReq(http.MethodPost, "/api/sms/send", "Bearer valid-api-token", `{"imsi":"234109999999999","to":"+447700900123","body":"hi"}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown IMSI status=%d, want 404", rec.Code)
+	}
+	waitAlert("HTTP 404", "234109999999999")
+
+	// Valid token + unregistered line (409) -> alert.
+	s.smsSendFn = nil
+	if rec := doReq(http.MethodPost, "/api/sms/send", "Bearer valid-api-token", `{"imsi":"234101234567890","to":"+447700900123","body":"hi"}`); rec.Code != http.StatusConflict {
+		t.Fatalf("unregistered line status=%d, want 409", rec.Code)
+	}
+	waitAlert("HTTP 409", "UK Line", "not registered")
+
+	// Valid token + carrier SIP error (502) -> alert.
+	s.smsSendFn = func(_ context.Context, lineID, to, body string) (store.MessageRecord, error) {
+		return store.MessageRecord{ID: 7, LineID: lineID, Peer: to, Body: body, Status: "failed", Error: "SIP 503"}, errors.New("MO SMS rejected: SIP 503")
+	}
+	if rec := doReq(http.MethodPost, "/api/sms/send", "Bearer valid-api-token", `{"imsi":"234101234567890","to":"+447700900123","body":"hi"}`); rec.Code != http.StatusBadGateway {
+		t.Fatalf("carrier error status=%d, want 502", rec.Code)
+	}
+	waitAlert("HTTP 502", "SIP 503", "+447700900123")
+
+	// GET with valid token (405) -> alert.
+	if rec := doReq(http.MethodGet, "/api/sms/send", "Bearer valid-api-token", ""); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET valid token status=%d, want 405", rec.Code)
+	}
+	waitAlert("HTTP 405", "method not allowed (GET)")
+
+	// DisconnectAlert=false must suppress alerts even on valid token + failed send (502).
+	cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Notifications.Telegram.DisconnectAlert = false
+	})
+	if rec := doReq(http.MethodPost, "/api/sms/send", "Bearer valid-api-token", `{"imsi":"234101234567890","to":"+447700900123","body":"hi"}`); rec.Code != http.StatusBadGateway {
+		t.Fatalf("disabled alert 502 status=%d, want 502", rec.Code)
+	}
+	assertNoAlert("disconnect_alert=false")
 }

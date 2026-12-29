@@ -120,6 +120,9 @@ When the message was persisted but rejected or timed out by the carrier (`502`),
 | `502` | Bad Gateway | IMS `MESSAGE` timed out or was rejected by the carrier |
 | `503` | Service Unavailable | Gateway IMS coordinator or config service is not ready |
 
+> [!NOTE]
+> When Telegram Bot Push and **Disconnect & recovery alerts** (`disconnect_alert`) are enabled, any failed SMS API request authenticated with the valid `API Token` (including asynchronous carrier SMSC `RP-ERROR` rejections) sends a failure alert to Telegram. Unauthenticated or wrong-token requests (`401`) do not trigger alerts.
+
 ### 1.5 Examples
 
 #### curl

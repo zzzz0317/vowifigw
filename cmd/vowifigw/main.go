@@ -119,6 +119,15 @@ func main() {
 			}
 		}
 	})
+	smsEng.SetOnAPIFailure(func(line config.LineConfig, to, body, reason string) {
+		pushDisp.NotifyAPISMSFailure(notify.APISMSFailureAlert{
+			Line:   &line,
+			IMSI:   line.IMSI,
+			To:     to,
+			Body:   body,
+			Reason: reason,
+		})
+	})
 
 	sipSrv := sipserver.NewServer(cfgMgr, db, logHub.WithModule("sip.local"), func(callRec store.CallRecord) {
 		if apiSrv != nil {
@@ -145,6 +154,7 @@ func main() {
 	go pushDisp.RunAlertMonitor(appCtx)
 
 	apiSrv = api.NewServer(cfgMgr, hm, sup, imsCoord, sipSrv, esimSvc, db, logHub, authMgr)
+	apiSrv.SetNotifier(pushDisp)
 	initScanCtx, initScanCancel := context.WithTimeout(appCtx, 8*time.Second)
 	hm.WaitInitialScan(initScanCtx)
 	initScanCancel()

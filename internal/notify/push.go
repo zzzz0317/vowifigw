@@ -464,6 +464,123 @@ func (d *Dispatcher) RunAlertMonitor(ctx context.Context) {
 	}
 }
 
+// APISMSFailureAlert describes a failed SMS send attempt via the external Bearer-authenticated SMS API.
+type APISMSFailureAlert struct {
+	Line       *config.LineConfig
+	IMSI       string
+	To         string
+	Body       string
+	HTTPStatus int
+	Reason     string
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "..."
+}
+
+func formatAPISMSFailureMessage(lang string, info APISMSFailureAlert) string {
+	zh := lang == "zh-CN"
+	var b strings.Builder
+	if zh {
+		b.WriteString("❌ <b>VoWiFi API 短信发送失败告警</b>")
+	} else {
+		b.WriteString("❌ <b>VoWiFi API SMS Send Failed</b>")
+	}
+
+	if info.Line != nil {
+		label := strings.TrimSpace(info.Line.Name)
+		if label == "" {
+			label = "Line #" + info.Line.ID
+		}
+		if info.Line.MSISDN != "" {
+			label += " (" + info.Line.MSISDN + ")"
+		}
+		if zh {
+			fmt.Fprintf(&b, "\n<b>线路:</b> <code>%s</code>", html.EscapeString(label))
+		} else {
+			fmt.Fprintf(&b, "\n<b>Line:</b> <code>%s</code>", html.EscapeString(label))
+		}
+	}
+
+	imsi := strings.TrimSpace(info.IMSI)
+	if imsi == "" && info.Line != nil {
+		imsi = strings.TrimSpace(info.Line.IMSI)
+	}
+	if imsi != "" {
+		fmt.Fprintf(&b, "\n<b>IMSI:</b> <code>%s</code>", html.EscapeString(imsi))
+	}
+
+	if to := strings.TrimSpace(info.To); to != "" {
+		if zh {
+			fmt.Fprintf(&b, "\n<b>目标号码:</b> <code>%s</code>", html.EscapeString(to))
+		} else {
+			fmt.Fprintf(&b, "\n<b>To:</b> <code>%s</code>", html.EscapeString(to))
+		}
+	}
+
+	if info.HTTPStatus > 0 {
+		if zh {
+			fmt.Fprintf(&b, "\n<b>状态码:</b> <code>HTTP %d</code>", info.HTTPStatus)
+		} else {
+			fmt.Fprintf(&b, "\n<b>Status:</b> <code>HTTP %d</code>", info.HTTPStatus)
+		}
+	} else {
+		if zh {
+			b.WriteString("\n<b>阶段:</b> <code>短信中心回执拒绝 (RP-ERROR)</code>")
+		} else {
+			b.WriteString("\n<b>Stage:</b> <code>SMSC Submit Report (RP-ERROR)</code>")
+		}
+	}
+
+	reason := strings.TrimSpace(info.Reason)
+	if reason == "" {
+		reason = "unknown error"
+	}
+	if zh {
+		fmt.Fprintf(&b, "\n<b>原因:</b> %s", html.EscapeString(reason))
+	} else {
+		fmt.Fprintf(&b, "\n<b>Reason:</b> %s", html.EscapeString(reason))
+	}
+
+	if strings.TrimSpace(info.Body) != "" {
+		preview := truncateRunes(info.Body, 200)
+		if zh {
+			fmt.Fprintf(&b, "\n<b>内容:</b> %s", html.EscapeString(preview))
+		} else {
+			fmt.Fprintf(&b, "\n<b>Content:</b> %s", html.EscapeString(preview))
+		}
+	}
+
+	return b.String()
+}
+
+// NotifyAPISMSFailure sends a Telegram alert when an external SMS API request authenticated
+// with a valid Bearer token fails, reusing the Telegram disconnect_alert toggle.
+func (d *Dispatcher) NotifyAPISMSFailure(info APISMSFailureAlert) {
+	if d == nil || d.cfgMgr == nil {
+		return
+	}
+	snap := d.cfgMgr.Snapshot()
+	tg := snap.Notifications.Telegram
+	if !telegramAlertsActive(tg) {
+		return
+	}
+	lang := config.NormalizeLanguage(snap.Language)
+
+	d.alertMu.Lock()
+	cancelled := d.ctx != nil && d.ctx.Err() != nil
+	d.alertMu.Unlock()
+	if cancelled {
+		return
+	}
+
+	d.dispatchHTML(tg, formatAPISMSFailureMessage(lang, info))
+}
+
 func (d *Dispatcher) NotifyIncomingSMS(line config.LineConfig, sender, body string) {
 	nc := d.cfgMgr.Snapshot().Notifications
 	if nc.Webhook.Enabled && nc.Webhook.IncomingSMS && nc.Webhook.URL != "" {

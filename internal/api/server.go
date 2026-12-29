@@ -32,6 +32,7 @@ import (
 	halmgr "github.com/zzzz0317/vowifigw/internal/hal/manager"
 	"github.com/zzzz0317/vowifigw/internal/ims"
 	"github.com/zzzz0317/vowifigw/internal/logging"
+	"github.com/zzzz0317/vowifigw/internal/notify"
 	"github.com/zzzz0317/vowifigw/internal/sipserver"
 	"github.com/zzzz0317/vowifigw/internal/store"
 	"github.com/zzzz0317/vowifigw/internal/supervisor"
@@ -50,6 +51,7 @@ type Server struct {
 	logHub   *logging.Hub
 	logger   *slog.Logger
 	authMgr   *auth.Manager
+	pushDisp  *notify.Dispatcher
 	smsSendFn func(ctx context.Context, lineID, to, body string) (store.MessageRecord, error)
 	mux       *http.ServeMux
 
@@ -114,6 +116,11 @@ func NewServer(
 		})
 	}
 	return s
+}
+
+// SetNotifier attaches the notification dispatcher used for authenticated API failure alerts.
+func (s *Server) SetNotifier(d *notify.Dispatcher) {
+	s.pushDisp = d
 }
 
 func (s *Server) registerRoutes() {

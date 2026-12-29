@@ -492,3 +492,94 @@ func TestStartupNotificationAndGraceWindow(t *testing.T) {
 		t.Fatalf("expected fault alert after grace expiry, got %v", sent)
 	}
 }
+
+func TestNotifyAPISMSFailureReusesDisconnectAlertToggle(t *testing.T) {
+	cfgMgr, err := config.LoadOrInit(filepath.Join(t.TempDir(), "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Language = "en"
+		c.Notifications.Telegram = config.TelegramConfig{
+			Enabled:         true,
+			BotToken:        "123:tok",
+			ChatID:          "999",
+			DisconnectAlert: true,
+		}
+	})
+
+	d := NewDispatcher(cfgMgr, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	d.nowFn = func() time.Time { return now }
+
+	var sent []string
+	d.sendTelegramFn = func(_ config.TelegramConfig, htmlText string) {
+		sent = append(sent, htmlText)
+	}
+
+	// Activate startup grace window; API SMS failures must NOT be suppressed during startup grace.
+	d.NotifyStartup(20 * time.Second)
+	if len(sent) != 1 {
+		t.Fatalf("expected startup notice, got %d: %v", len(sent), sent)
+	}
+
+	line := config.LineConfig{ID: "1", Name: "UK <Main>", IMSI: "234101234567890", MSISDN: "+447700900001"}
+	longBody := strings.Repeat("A", 210) + "&<end>"
+	d.NotifyAPISMSFailure(APISMSFailureAlert{
+		Line:       &line,
+		IMSI:       line.IMSI,
+		To:         "+447700900123",
+		Body:       longBody,
+		HTTPStatus: http.StatusBadGateway,
+		Reason:     "SIP 503 <temp> & retry",
+	})
+	if len(sent) != 2 {
+		t.Fatalf("expected API failure alert during grace window, got %d: %v", len(sent), sent)
+	}
+	msg := sent[1]
+	for _, want := range []string{
+		"VoWiFi API SMS Send Failed",
+		"UK &lt;Main&gt; (+447700900001)",
+		"234101234567890",
+		"+447700900123",
+		"HTTP 502",
+		"SIP 503 &lt;temp&gt; &amp; retry",
+		strings.Repeat("A", 200) + "...",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("alert message missing %q:\n%s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "&lt;end&gt;") {
+		t.Fatalf("body was not truncated at 200 runes:\n%s", msg)
+	}
+
+	// HTTPStatus == 0 renders SMSC RP-ERROR stage.
+	d.NotifyAPISMSFailure(APISMSFailureAlert{
+		Line:   &line,
+		To:     "+447700900123",
+		Reason: "SMSC rejected SMS: RP-Cause 21",
+	})
+	if len(sent) != 3 || !strings.Contains(sent[2], "SMSC Submit Report (RP-ERROR)") {
+		t.Fatalf("expected RP-ERROR stage message, got %v", sent[2:])
+	}
+
+	// DisconnectAlert=false disables alert.
+	cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Notifications.Telegram.DisconnectAlert = false
+	})
+	d.NotifyAPISMSFailure(APISMSFailureAlert{HTTPStatus: http.StatusBadRequest, Reason: "bad json"})
+	if len(sent) != 3 {
+		t.Fatalf("expected alert suppressed when disconnect_alert=false, got %d", len(sent))
+	}
+
+	// Telegram.Enabled=false disables alert even when DisconnectAlert=true.
+	cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Notifications.Telegram.DisconnectAlert = true
+		c.Notifications.Telegram.Enabled = false
+	})
+	d.NotifyAPISMSFailure(APISMSFailureAlert{HTTPStatus: http.StatusBadRequest, Reason: "bad json"})
+	if len(sent) != 3 {
+		t.Fatalf("expected alert suppressed when telegram.enabled=false, got %d", len(sent))
+	}
+}

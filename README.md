@@ -11,11 +11,11 @@ VoWiFiGW is a self-hosted, multi-SIM **VoWiFi (Voice & SMS over Wi-Fi) → SIP**
 - **Multi-SIM VoWiFi**: Attach several SIM cards concurrently, with independent start/stop/reconnect and per-line status.
 - **Pure userspace smart-card access**: Built-in USB CCID driver over libusb, with optional PC/SC compatibility. No host `pcscd` or vendor driver patches are required.
 - **Pure userspace IPsec**: SWu ePDG (IKEv2/EAP-AKA) and IMS `sec-agree` IPsec run in userspace, so no `/dev/net/tun`, `CAP_NET_ADMIN`, or kernel XFRM setup is needed.
-- **SMS**: Send and receive SMS from the WebUI or API, with GSM-7/UCS-2 support, concatenated long-SMS handling, and SQLite WAL persistence.
+- **SMS**: Send and receive SMS from the WebUI or the Bearer-authenticated HTTP API ([API & Webhook Reference](docs/api-and-webhook.md)), with GSM-7/UCS-2 support, concatenated long-SMS handling, and SQLite WAL persistence.
 - **Voice**: AMR-NB ↔ G.711 PCMU media bridge, an integrated browser softphone, and local SIP access.
 - **SIP access**: Unified port routing by SIP account, per-line port blocks, or both; UDP, TCP, and TLS transports with Digest authentication.
 - **Web management console**: Live line overview, SMS center, softphone, streaming logs, configuration, and English/Simplified-Chinese UI.
-- **Notifications**: Webhook and Telegram notifications for incoming SMS and calls, including an independent Telegram proxy setting.
+- **Notifications & Feeds**: Webhook HTTP POST callbacks ([API & Webhook Reference](docs/api-and-webhook.md)), Telegram alerts (incoming SMS/calls, disconnect/recovery, with an independent proxy setting), and a token-authenticated RSS feed for line status, SMS, and calls.
 - **eSIM management**: Local `lpac` integration and ESTKme Max/Plus+ profile switching (see the status note below).
 
 ## Why VoWiFiGW
@@ -126,6 +126,10 @@ make clean          # Remove build artifacts
 ```
 
 `make backend` uses CGO for the userspace reader and AMR codec dependencies. For a complete build from a clean checkout, use `make all` after installing the frontend and system dependencies.
+
+## API & Webhook
+
+For external integration details—including `POST /api/sms/send` (Bearer token authentication) and Webhook HTTP POST event payloads with `HMAC-SHA256` signature verification—see [docs/api-and-webhook.md](docs/api-and-webhook.md) ([简体中文](docs/api-and-webhook.zh-CN.md)).
 
 ## Diagnostics
 

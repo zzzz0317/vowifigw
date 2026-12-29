@@ -11,11 +11,11 @@ VoWiFiGW 是一个可自托管的多 SIM 卡 **VoWiFi（Voice & SMS over Wi-Fi�
 - **多卡 VoWiFi**：支持多张 SIM 卡并发上线，每张卡可独立启停、重连并查看状态。
 - **纯用户态读卡**：内置基于 libusb 的 USB CCID 驱动，也可选用 PC/SC 兼容后端，无需宿主机运行 `pcscd`，也无需为特殊读卡器打驱动补丁。
 - **纯用户态 IPsec**：SWu ePDG（IKEv2 / EAP-AKA）和 IMS `sec-agree` IPsec 均在用户态完成，不依赖 `/dev/net/tun`、`CAP_NET_ADMIN` 或内核 XFRM。
-- **短信**：可在 WebUI 或 API 中收发短信，支持 GSM-7/UCS-2、长短信拼接，并使用 SQLite WAL 持久化。
+- **短信**：可在 WebUI 或 Bearer Token 鉴权的 HTTP API（[API 与 Webhook 接口文档](docs/api-and-webhook.zh-CN.md)）中收发短信，支持 GSM-7/UCS-2、长短信拼接，并使用 SQLite WAL 持久化。
 - **语音**：提供 AMR-NB ↔ G.711 PCMU 媒体桥、内置浏览器软电话和本地 SIP 接入。
 - **SIP 接入**：支持按 SIP 账号在统一端口路由、每卡独立端口段，或同时启用两种方式；支持 UDP、TCP、TLS 和 Digest 认证。
 - **Web 管理控制台**：提供线路总览、短信中心、软电话、实时日志、全局配置以及英文/简体中文界面。
-- **通知推送**：新短信和来电支持 Webhook 与 Telegram 推送，Telegram 可单独配置代理。
+- **通知与订阅**：Webhook HTTP POST 回调（[API 与 Webhook 接口文档](docs/api-and-webhook.zh-CN.md)）、Telegram 通知与断线/恢复告警（支持独立代理），以及带 Token 鉴权的 RSS 订阅（当前状态、短信、通话）。
 - **eSIM 管理**：支持本地 `lpac` 以及 ESTKme Max/Plus+ 配置切换（见下方测试状态说明）。
 
 ## 本项目的优势
@@ -126,6 +126,10 @@ make clean          # 清理编译产物
 ```
 
 `make backend` 会通过 CGO 使用读卡器与 AMR 编解码相关的系统库。在全新检出中，安装前端和系统依赖后直接执行 `make all` 即可完成完整编译。
+
+## API 与 Webhook 文档
+
+外部集成接口说明（包含 `POST /api/sms/send` 短信发送接口与 Webhook HTTP POST 回调格式及 `HMAC-SHA256` 签名校验示例）请参考 [docs/api-and-webhook.zh-CN.md](docs/api-and-webhook.zh-CN.md)（[English](docs/api-and-webhook.md)）。
 
 ## 诊断方式
 

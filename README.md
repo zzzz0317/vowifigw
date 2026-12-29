@@ -40,7 +40,7 @@ Compared with the original container-per-SIM design, VoWiFiGW ships as a **singl
 From the repository root:
 
 ```bash
-docker compose -f deploy/docker/docker-compose.yml up -d --build
+docker compose -f deploy/docker/compose.yml up -d --build
 ```
 
 The Compose file bind-mounts the live host USB bus (`/dev/bus/usb`), so readers plugged in after the container starts are detected without restarting it. It uses host networking and stores data in `./data`. The container does not require host `pcscd`, `/dev/net/tun`, or the Docker socket. To set an administrator password, uncomment or add `VOWIFIGW_ADMIN_PASSWORD` under `environment` in the Compose file before starting. Check the initial password or logs with:
@@ -50,6 +50,8 @@ docker logs vowifigw
 ```
 
 Then open `https://<host-ip>:8443`.
+
+The Docker image does not bundle `lpac`. To enable local `lpac` integration in Docker, download a Linux release of [`lpac`](https://github.com/estkme-group/lpac/releases) matching your host architecture and place the executable at `./data/lpac/lpac` (`chmod +x ./data/lpac/lpac`); since `./data` is mounted to `/data`, the container detects `/data/lpac/lpac` automatically.
 
 ### Option 2: Local installation
 

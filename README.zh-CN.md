@@ -40,7 +40,7 @@ VoWiFiGW 是一个可自托管的多 SIM 卡 **VoWiFi（Voice & SMS over Wi-Fi�
 在仓库根目录执行：
 
 ```bash
-docker compose -f deploy/docker/docker-compose.yml up -d --build
+docker compose -f deploy/docker/compose.yml up -d --build
 ```
 
 Compose 配置会直接挂载宿主机的 `/dev/bus/usb`，因此容器启动后新插入的读卡器也能被立即识别，无需重启容器。它使用 host 网络，并将数据保存在 `./data`。容器不依赖宿主机 `pcscd`、`/dev/net/tun` 或 Docker socket。如需设置管理员密码，请在启动前取消注释或添加 Compose 文件中的 `VOWIFIGW_ADMIN_PASSWORD` 环境变量。查看首次启动密码或日志：
@@ -50,6 +50,8 @@ docker logs vowifigw
 ```
 
 然后打开 `https://<服务器IP>:8443`。
+
+Docker 镜像默认未内置 `lpac`。如需在容器中使用 `lpac`，请自行下载与宿主机架构匹配的 Linux 版 [`lpac`](https://github.com/estkme-group/lpac/releases)，将可执行文件放到 `./data/lpac/lpac`（并赋予执行权限：`chmod +x ./data/lpac/lpac`）；由于 `./data` 已挂载到容器 `/data`，程序会自动识别 `/data/lpac/lpac`。
 
 ### 方式二：本地安装
 

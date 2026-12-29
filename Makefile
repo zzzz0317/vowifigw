@@ -14,7 +14,7 @@ test:
 	go test -v -race ./internal/...
 
 docker-build:
-	docker compose -f deploy/docker/docker-compose.yml build
+	docker compose -f deploy/docker/compose.yml build
 
 install-systemd: all
 	install -d -m 0750 /etc/vowifigw /var/lib/vowifigw

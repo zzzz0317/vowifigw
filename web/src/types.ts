@@ -152,10 +152,27 @@ export interface CallRecord {
   imsi: string;
   direction: 'in' | 'out';
   peer: string;
+  via?: 'browser' | 'sip' | '';
   status: string;
   reason?: string;
   started_at: string;
+  answered_at?: string;
   ended_at?: string;
+}
+
+export interface ActiveCall {
+  call_id: string;
+  db_record_id?: number;
+  line_id: string;
+  direction: 'in' | 'out';
+  peer: string;
+  via: '' | 'browser' | 'sip';
+  sip_user?: string;
+  state: 'dialing' | 'ringing' | 'connected';
+  started_at: string;
+  answered_at?: string;
+  elapsed_ms?: number;
+  client_anchor_ms?: number;
 }
 
 export interface LogEntry {

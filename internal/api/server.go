@@ -95,6 +95,12 @@ func NewServer(
 				"caller":  caller,
 			})
 		})
+		sipSrv.SetActiveCallsCallback(func(active []sipserver.ActiveCallSnapshot) {
+			s.BroadcastJSON(map[string]any{
+				"type":         "active_calls",
+				"active_calls": active,
+			})
+		})
 	}
 	s.registerRoutes()
 
@@ -383,7 +389,14 @@ func (s *Server) handleListCalls(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"calls": calls})
+	active := []sipserver.ActiveCallSnapshot{}
+	if s.sipSrv != nil {
+		active = s.sipSrv.ActiveCalls()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"calls":        calls,
+		"active_calls": active,
+	})
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
@@ -848,10 +861,15 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// Push initial snapshot + live log subscription
+	activeCalls := []sipserver.ActiveCallSnapshot{}
+	if s.sipSrv != nil {
+		activeCalls = s.sipSrv.ActiveCalls()
+	}
 	initMsg, _ := json.Marshal(map[string]any{
-		"type":  "init",
-		"cards": s.halMgr.Cards(),
-		"lines": s.supMgr.ListStatuses(),
+		"type":         "init",
+		"cards":        s.halMgr.Cards(),
+		"lines":        s.supMgr.ListStatuses(),
+		"active_calls": activeCalls,
 	})
 	_ = conn.Write(r.Context(), websocket.MessageText, initMsg)
 
@@ -901,10 +919,28 @@ func (s *Server) handleSoftphoneWS(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	var writeMu sync.Mutex
+	var cidMu sync.Mutex
 	var activeCID string
+	getActiveCID := func() string {
+		cidMu.Lock()
+		defer cidMu.Unlock()
+		return activeCID
+	}
+	setActiveCID := func(cid string) {
+		cidMu.Lock()
+		activeCID = cid
+		cidMu.Unlock()
+	}
+	clearActiveCIDIf := func(cid string) {
+		cidMu.Lock()
+		if activeCID == cid {
+			activeCID = ""
+		}
+		cidMu.Unlock()
+	}
 	defer func() {
-		if activeCID != "" {
-			s.sipSrv.HangupBrowserCall(activeCID)
+		if cid := getActiveCID(); cid != "" {
+			s.sipSrv.HangupBrowserCall(cid)
 		}
 	}()
 
@@ -926,8 +962,8 @@ func (s *Server) handleSoftphoneWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if typ == websocket.MessageBinary {
-			if activeCID != "" {
-				s.sipSrv.PushBrowserPCM16(activeCID, data)
+			if cid := getActiveCID(); cid != "" {
+				s.sipSrv.PushBrowserPCM16(cid, data)
 			}
 			continue
 		}
@@ -943,37 +979,50 @@ func (s *Server) handleSoftphoneWS(w http.ResponseWriter, r *http.Request) {
 		}
 		switch cmd.Action {
 		case "dial":
-			cid, derr := s.sipSrv.DialFromBrowser(ctx, cmd.LineID, cmd.To, sendPCM, func(reason string) {
-				sendJSON(map[string]any{"event": "ended", "reason": reason})
+			_, derr := s.sipSrv.DialFromBrowser(ctx, cmd.LineID, cmd.To, sipserver.BrowserDialCallbacks{
+				OnDialing: func(callID string, startedAt time.Time) {
+					setActiveCID(callID)
+					sendJSON(map[string]any{"event": "dialing", "call_id": callID, "started_at": startedAt})
+				},
+				OnRinging: func(callID string) {
+					sendJSON(map[string]any{"event": "ringing", "call_id": callID})
+				},
+				OnConnected: func(callID string, answeredAt time.Time) {
+					sendJSON(map[string]any{"event": "connected", "call_id": callID, "answered_at": answeredAt})
+				},
+				OnPCMDown: sendPCM,
+				OnEnded: func(callID, reason string) {
+					clearActiveCIDIf(callID)
+					sendJSON(map[string]any{"event": "ended", "call_id": callID, "reason": reason})
+				},
 			})
 			if derr != nil {
 				sendJSON(map[string]any{"event": "error", "error": derr.Error()})
-			} else {
-				activeCID = cid
-				sendJSON(map[string]any{"event": "dialing", "call_id": cid})
 			}
 		case "answer":
-			if aerr := s.sipSrv.AnswerFromBrowser(cmd.CallID, sendPCM, func(reason string) {
-				sendJSON(map[string]any{"event": "ended", "reason": reason})
-			}); aerr != nil {
+			answeredAt, aerr := s.sipSrv.AnswerFromBrowser(cmd.CallID, sendPCM, func(reason string) {
+				clearActiveCIDIf(cmd.CallID)
+				sendJSON(map[string]any{"event": "ended", "call_id": cmd.CallID, "reason": reason})
+			})
+			if aerr != nil {
 				sendJSON(map[string]any{"event": "error", "error": aerr.Error()})
 			} else {
-				activeCID = cmd.CallID
-				sendJSON(map[string]any{"event": "connected", "call_id": cmd.CallID})
+				setActiveCID(cmd.CallID)
+				sendJSON(map[string]any{"event": "connected", "call_id": cmd.CallID, "answered_at": answeredAt})
 			}
 		case "dtmf":
-			if activeCID != "" && len(cmd.Digit) > 0 {
-				s.sipSrv.SendBrowserDTMF(activeCID, cmd.Digit[0])
+			if cid := getActiveCID(); cid != "" && len(cmd.Digit) > 0 {
+				s.sipSrv.SendBrowserDTMF(cid, cmd.Digit[0])
 			}
 		case "hangup":
 			target := cmd.CallID
 			if target == "" {
-				target = activeCID
+				target = getActiveCID()
 			}
 			if target != "" {
+				clearActiveCIDIf(target)
 				s.sipSrv.HangupBrowserCall(target)
-				activeCID = ""
-				sendJSON(map[string]any{"event": "ended", "reason": "hung up"})
+				sendJSON(map[string]any{"event": "ended", "call_id": target, "reason": "hung up"})
 			}
 		}
 	}

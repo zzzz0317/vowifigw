@@ -6,15 +6,25 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"time"
 
 	"github.com/zzzz0317/vowifigw/internal/ims/media"
 	"github.com/zzzz0317/vowifigw/internal/ims/ua"
 	"github.com/zzzz0317/vowifigw/internal/store"
 )
 
+// BrowserDialCallbacks receives live state transitions and media frames for a browser-originated VoWiFi call.
+type BrowserDialCallbacks struct {
+	OnDialing   func(callID string, startedAt time.Time)
+	OnRinging   func(callID string)
+	OnConnected func(callID string, answeredAt time.Time)
+	OnPCMDown   func(pcm16LE []byte)
+	OnEnded     func(callID, reason string)
+}
+
 // DialFromBrowser initiates an outbound VoWiFi voice call from the WebUI Softphone!
 // Audio is streamed bidirectionally as 20ms 8kHz 16-bit PCM frames over WebSocket <-> AMR-NB RTP inside the SIM's VirtualNIC!
-func (s *Server) DialFromBrowser(ctx context.Context, lineID, dialNum string, onPCMDown func(pcm16LE []byte), onEnded func(reason string)) (string, error) {
+func (s *Server) DialFromBrowser(ctx context.Context, lineID, dialNum string, cb BrowserDialCallbacks) (string, error) {
 	s.mu.RLock()
 	lb := s.lines[lineID]
 	s.mu.RUnlock()
@@ -51,17 +61,19 @@ func (s *Server) DialFromBrowser(ctx context.Context, lineID, dialNum string, on
 	inv.SetHeader("P-Early-Media", "supported")
 	inv.SetHeader("Content-Type", "application/sdp")
 
-	callRec, _ := s.db.AddCall(context.Background(), store.CallRecord{
+	startedAt := time.Now().UTC()
+	callRec := s.recordAddCall(store.CallRecord{
 		LineID:    lineID,
 		IMSI:      lb.Line.IMSI,
 		Direction: "out",
 		Peer:      dialNum,
 		SIPCallID: callID,
+		Via:       "browser",
 		Status:    "dialing",
+		StartedAt: startedAt,
 	})
-	if s.onCallEv != nil {
-		s.onCallEv(callRec)
-	}
+
+	ringCtx, cancelInvite := context.WithTimeout(ctx, s.cfgMgr.Snapshot().SIP.RingTimeout)
 
 	bc := &BrowserAudioCall{
 		CallID:    callID,
@@ -73,11 +85,24 @@ func (s *Server) DialFromBrowser(ctx context.Context, lineID, dialNum string, on
 		dtmfPT:    101,
 		seq:       1,
 		ts:        160,
-		onPCMDown: onPCMDown,
+		onPCMDown: cb.OnPCMDown,
 		logger:    s.logger,
+	}
+	ac := &activeCall{
+		DBRecordID:       callRec.ID,
+		LineID:           lineID,
+		Direction:        "out",
+		Peer:             dialNum,
+		Via:              "browser",
+		State:            "dialing",
+		StartedAt:        startedAt,
+		IMSCallID:        callID,
+		PendingOutINVITE: inv,
+		CancelInvite:     cancelInvite,
 	}
 	s.mu.Lock()
 	s.browserSinks[callID] = bc
+	s.callsByIMS[callID] = ac
 	s.mu.Unlock()
 	s.logger.Info("initiating outbound VoWiFi call from WebUI Softphone",
 		slog.String("line_id", lineID),
@@ -86,18 +111,50 @@ func (s *Server) DialFromBrowser(ctx context.Context, lineID, dialNum string, on
 		slog.Int("ims_rtp_port", int(imsRTPPort)),
 	)
 
+	if cb.OnDialing != nil {
+		cb.OnDialing(callID, startedAt)
+	}
+	s.notifyActiveCalls()
+
 	go func() {
-		ringCtx, cancel := context.WithTimeout(ctx, s.cfgMgr.Snapshot().SIP.RingTimeout)
-		defer cancel()
+		defer cancelInvite()
 
 		var earlyAnswerSDP []byte
-		resp, txErr := lb.IMS.SendInviteAndWait(ringCtx, inv, s.cfgMgr.Snapshot().SIP.RingTimeout, captureIMSProvisionalSDP(&earlyAnswerSDP))
-		if txErr != nil || resp.StatusCode != 200 {
-			bc.Close()
+		captureSDP := captureIMSProvisionalSDP(&earlyAnswerSDP)
+		resp, txErr := lb.IMS.SendInviteAndWait(ringCtx, inv, s.cfgMgr.Snapshot().SIP.RingTimeout, func(prov *ua.Message) {
+			captureSDP(prov)
+			becameRinging := false
 			s.mu.Lock()
-			delete(s.browserSinks, callID)
+			ac.GotIMSProvisional = true
+			if prov != nil && prov.StatusCode >= 180 && prov.StatusCode < 200 && ac.State == "dialing" {
+				ac.State = "ringing"
+				becameRinging = true
+			}
 			s.mu.Unlock()
+			if becameRinging {
+				s.recordCallRinging(callRec.ID)
+				s.notifyActiveCalls()
+				if cb.OnRinging != nil {
+					cb.OnRinging(callID)
+				}
+			}
+		})
+		if txErr != nil || resp.StatusCode != 200 {
+			s.mu.Lock()
+			if s.browserSinks[callID] == bc {
+				delete(s.browserSinks, callID)
+			}
+			if s.callsByIMS[callID] == ac {
+				delete(s.callsByIMS, callID)
+			}
+			s.mu.Unlock()
+			bc.Close()
+			s.notifyActiveCalls()
+			if ac.finalized.Load() {
+				return
+			}
 
+			status := "failed"
 			reason := "call unanswered or rejected"
 			if txErr != nil {
 				reason = txErr.Error()
@@ -108,6 +165,7 @@ func (s *Server) DialFromBrowser(ctx context.Context, lineID, dialNum string, on
 				)
 			} else if resp != nil {
 				reason = fmt.Sprintf("SIP %d %s", resp.StatusCode, resp.Reason)
+				status = sipStatusToCallDisposition(resp.StatusCode)
 				s.logger.Info("WebUI Softphone outbound INVITE received non-200 response",
 					slog.String("line_id", lineID),
 					slog.String("call_id", callID),
@@ -115,9 +173,9 @@ func (s *Server) DialFromBrowser(ctx context.Context, lineID, dialNum string, on
 					slog.String("reason", resp.Reason),
 				)
 			}
-			_ = s.db.FinalizeCall(context.Background(), callRec.ID, "failed", reason)
-			if onEnded != nil {
-				onEnded(reason)
+			s.finalizeCallOnce(ac, status, reason)
+			if cb.OnEnded != nil {
+				cb.OnEnded(callID, reason)
 			}
 			return
 		}
@@ -148,9 +206,20 @@ func (s *Server) DialFromBrowser(ctx context.Context, lineID, dialNum string, on
 				slog.String("err", serr.Error()),
 				slog.String("raw_sdp", string(answerSDP)),
 			)
+			s.sendIMSBYE(lb, peerContact, fromHdr, resp.Header("To"), callID, dialogRoutes)
+			s.mu.Lock()
+			if s.browserSinks[callID] == bc {
+				delete(s.browserSinks, callID)
+			}
+			if s.callsByIMS[callID] == ac {
+				delete(s.callsByIMS, callID)
+			}
+			s.mu.Unlock()
 			bc.Close()
-			if onEnded != nil {
-				onEnded("invalid carrier SDP")
+			s.notifyActiveCalls()
+			s.finalizeCallOnce(ac, "failed", "invalid carrier SDP")
+			if cb.OnEnded != nil {
+				cb.OnEnded(callID, "invalid carrier SDP")
 			}
 			return
 		}
@@ -162,22 +231,31 @@ func (s *Server) DialFromBrowser(ctx context.Context, lineID, dialNum string, on
 		}
 		bc.imsTarget = &net.UDPAddr{IP: net.IP(imsSDP.Addr.AsSlice()), Port: int(imsSDP.Port)}
 
+		answeredAt := time.Now().UTC()
 		s.mu.Lock()
-		s.callsByIMS[callID] = &activeCall{
-			DBRecordID: callRec.ID,
-			LineID:     lineID,
-			Direction:  "out",
-			IMSCallID:  callID,
-			IMSPeerURI: peerContact,
-			IMSFrom:    fromHdr,
-			IMSTo:      resp.Header("To"),
-			IMSRoutes:  dialogRoutes,
-			IMSSDPBody: offerSDP,
-			Answered:   true,
+		if s.callsByIMS[callID] != ac {
+			s.mu.Unlock()
+			s.sendIMSBYE(lb, peerContact, fromHdr, resp.Header("To"), callID, dialogRoutes)
+			bc.Close()
+			return
 		}
+		ac.IMSPeerURI = peerContact
+		ac.IMSFrom = fromHdr
+		ac.IMSTo = resp.Header("To")
+		ac.IMSRoutes = dialogRoutes
+		ac.IMSSDPBody = offerSDP
+		ac.Answered = true
+		ac.State = "connected"
+		ac.AnsweredAt = &answeredAt
+		ac.PendingOutINVITE = nil
+		ac.CancelInvite = nil
 		s.mu.Unlock()
 
-		_ = s.db.FinalizeCall(context.Background(), callRec.ID, "answered", "")
+		s.recordCallAnswered(callRec.ID, "browser", answeredAt)
+		s.notifyActiveCalls()
+		if cb.OnConnected != nil {
+			cb.OnConnected(callID, answeredAt)
+		}
 		s.logger.Info("WebUI Softphone outbound call answered",
 			slog.String("line_id", lineID),
 			slog.String("call_id", callID),
@@ -187,30 +265,50 @@ func (s *Server) DialFromBrowser(ctx context.Context, lineID, dialNum string, on
 			slog.Int("dtmf_pt", int(bc.dtmfPT)),
 			slog.Bool("octet_aligned", imsSDP.OctetAligned),
 		)
-		bc.readIMSAudioLoop(onEnded)
+		bc.readIMSAudioLoop(func(reason string) {
+			s.mu.Lock()
+			if s.browserSinks[callID] == bc {
+				delete(s.browserSinks, callID)
+			}
+			removed := false
+			if s.callsByIMS[callID] == ac {
+				delete(s.callsByIMS, callID)
+				removed = true
+			}
+			s.mu.Unlock()
+			if removed {
+				s.finalizeCallOnce(ac, "ended", reason)
+				s.notifyActiveCalls()
+			}
+			if cb.OnEnded != nil {
+				cb.OnEnded(callID, reason)
+			}
+		})
 	}()
 
 	return callID, nil
 }
 
 // AnswerFromBrowser answers an incoming ringing VoWiFi call directly from the WebUI Softphone!
-func (s *Server) AnswerFromBrowser(callID string, onPCMDown func(pcm16LE []byte), onEnded func(reason string)) error {
+func (s *Server) AnswerFromBrowser(callID string, onPCMDown func(pcm16LE []byte), onEnded func(reason string)) (time.Time, error) {
 	s.logger.Info("answering incoming call from WebUI Softphone", slog.String("call_id", callID))
 	s.mu.RLock()
 	bc := s.browserSinks[callID]
+	ac := s.callsByIMS[callID]
 	var lb *LineBridge
 	if bc != nil {
 		lb = s.lines[bc.LineID]
 	}
 	s.mu.RUnlock()
-	if bc == nil || bc.inboundReq == nil || lb == nil || lb.IMS == nil || lb.VNIC == nil {
+	if bc == nil || bc.inboundReq == nil || (ac != nil && ac.Answered) || lb == nil || lb.IMS == nil || lb.VNIC == nil {
 		s.logger.Warn("cannot answer incoming call from WebUI Softphone: call not ringing or line offline",
 			slog.String("call_id", callID),
 			slog.Bool("has_bc", bc != nil),
 			slog.Bool("has_inbound_req", bc != nil && bc.inboundReq != nil),
+			slog.Bool("already_answered", ac != nil && ac.Answered),
 			slog.Bool("has_line_bridge", lb != nil && lb.IMS != nil && lb.VNIC != nil),
 		)
-		return fmt.Errorf("incoming call %s is no longer ringing", callID)
+		return time.Time{}, fmt.Errorf("incoming call %s is no longer ringing", callID)
 	}
 
 	imsSDP, err := media.ParseSDP(string(bc.inboundReq.Body))
@@ -221,7 +319,7 @@ func (s *Server) AnswerFromBrowser(callID string, onPCMDown func(pcm16LE []byte)
 			slog.String("err", err.Error()),
 			slog.String("raw_sdp", string(bc.inboundReq.Body)),
 		)
-		return err
+		return time.Time{}, err
 	}
 	imsRTPPort := uint16(35000 + (s.rtpNext.Add(2) % 4000))
 	imsUDP, err := lb.VNIC.ListenUDP(imsRTPPort, imsSDP.Addr.Is6())
@@ -232,7 +330,7 @@ func (s *Server) AnswerFromBrowser(callID string, onPCMDown func(pcm16LE []byte)
 			slog.Int("ims_rtp_port", int(imsRTPPort)),
 			slog.String("err", err.Error()),
 		)
-		return err
+		return time.Time{}, err
 	}
 
 	bc.imsUDP = imsUDP
@@ -261,23 +359,66 @@ func (s *Server) AnswerFromBrowser(callID string, onPCMDown func(pcm16LE []byte)
 			slog.String("err", err.Error()),
 		)
 		bc.Close()
-		return err
+		return time.Time{}, err
 	}
 
+	answeredAt := time.Now().UTC()
 	dialogRoutes := ua.ExtractDialogRouteSet(bc.inboundReq, false)
+	var (
+		lanPeer localSIPPeer
+		lanInv  *ua.Message
+		lanRTP  *net.UDPConn
+	)
 	s.mu.Lock()
-	s.callsByIMS[callID] = &activeCall{
-		LineID:     bc.LineID,
-		Direction:  "in",
-		IMSCallID:  callID,
-		IMSPeerURI: extractContactOrDefault(bc.inboundReq, ""),
-		IMSFrom:    resp200.Header("To"),
-		IMSTo:      bc.inboundReq.Header("From"),
-		IMSRoutes:  dialogRoutes,
-		IMSSDPBody: sdpAnswer,
-		Answered:   true,
+	ac = s.callsByIMS[callID]
+	if ac == nil {
+		ac = &activeCall{
+			LineID:    bc.LineID,
+			Direction: "in",
+			Peer:      bc.Peer,
+			IMSCallID: callID,
+			StartedAt: answeredAt,
+		}
+		s.callsByIMS[callID] = ac
+	} else {
+		lanPeer = ac.LANPeer
+		lanInv = ac.PendingLANInv
+		lanRTP = ac.PendingLANRTP
+		if ac.LANCallID != "" {
+			delete(s.callsByLAN, ac.LANCallID)
+		}
+		ac.LANPeer = nil
+		ac.LANCallID = ""
+		ac.LANFrom = ""
+		ac.LANTo = ""
+		ac.LANContact = ""
+		ac.SIPUser = ""
+		ac.PendingLANInv = nil
+		ac.PendingLANRTP = nil
 	}
+	ac.Via = "browser"
+	ac.State = "connected"
+	ac.Answered = true
+	ac.AnsweredAt = &answeredAt
+	ac.IMSPeerURI = extractContactOrDefault(bc.inboundReq, "")
+	ac.IMSFrom = resp200.Header("To")
+	ac.IMSTo = bc.inboundReq.Header("From")
+	ac.IMSRoutes = dialogRoutes
+	ac.IMSSDPBody = sdpAnswer
+	ac.PendingIMSReq = nil
+	ac.PendingIMSReply = nil
 	s.mu.Unlock()
+
+	if lanRTP != nil {
+		_ = lanRTP.Close()
+	}
+	if lanPeer != nil && lanInv != nil {
+		if cancelMsg := buildLANCancelFromInvite(lanInv); cancelMsg != nil {
+			s.writeLocalSIP(lanPeer, cancelMsg)
+		}
+	}
+	s.recordCallAnswered(ac.DBRecordID, "browser", answeredAt)
+	s.notifyActiveCalls()
 
 	s.logger.Info("answered incoming VoWiFi call via WebUI Softphone",
 		slog.String("call_id", callID),
@@ -288,8 +429,26 @@ func (s *Server) AnswerFromBrowser(callID string, onPCMDown func(pcm16LE []byte)
 		slog.Int("dtmf_pt", int(imsSDP.DTMFPayload)),
 		slog.Bool("octet_aligned", imsSDP.OctetAligned),
 	)
-	go bc.readIMSAudioLoop(onEnded)
-	return nil
+	go bc.readIMSAudioLoop(func(reason string) {
+		s.mu.Lock()
+		if s.browserSinks[callID] == bc {
+			delete(s.browserSinks, callID)
+		}
+		removed := false
+		if s.callsByIMS[callID] == ac {
+			delete(s.callsByIMS, callID)
+			removed = true
+		}
+		s.mu.Unlock()
+		if removed {
+			s.finalizeCallOnce(ac, "ended", reason)
+			s.notifyActiveCalls()
+		}
+		if onEnded != nil {
+			onEnded(reason)
+		}
+	})
+	return answeredAt, nil
 }
 
 func (b *BrowserAudioCall) getLogger() *slog.Logger {
@@ -401,13 +560,16 @@ func (s *Server) SendBrowserDTMF(callID string, digit byte) {
 	bc.ts += 480
 }
 
-// HangupBrowserCall terminates an active or ringing browser call cleanly (sending BYE or 603 Decline to IMS).
+// HangupBrowserCall terminates an active or ringing browser call cleanly (sending CANCEL, BYE, or 603 Decline to IMS).
 func (s *Server) HangupBrowserCall(callID string) {
 	s.mu.Lock()
 	bc := s.browserSinks[callID]
 	delete(s.browserSinks, callID)
 	ac := s.callsByIMS[callID]
 	delete(s.callsByIMS, callID)
+	if ac != nil && ac.LANCallID != "" {
+		delete(s.callsByLAN, ac.LANCallID)
+	}
 	var lb *LineBridge
 	if bc != nil {
 		lb = s.lines[bc.LineID]
@@ -420,30 +582,79 @@ func (s *Server) HangupBrowserCall(callID string) {
 		slog.String("call_id", callID),
 		slog.Bool("was_answered", ac != nil && ac.Answered),
 	)
-	if bc != nil {
-		if bc.inboundReq != nil && (ac == nil || !ac.Answered) && bc.inboundReply != nil {
+
+	// Case 1: Outbound unanswered call -> cancel context and send CANCEL if IMS sent 1xx.
+	if ac != nil && !ac.Answered && ac.Direction == "out" {
+		if ac.CancelInvite != nil {
+			ac.CancelInvite()
+		}
+		if ac.GotIMSProvisional && ac.PendingOutINVITE != nil && lb != nil && lb.IMS != nil {
+			if cancelMsg := buildIMSCancelFromInvite(ac.PendingOutINVITE); cancelMsg != nil {
+				if err := lb.IMS.WriteProtected(cancelMsg); err != nil {
+					s.logger.Warn("WebUI Softphone failed to send CANCEL to IMS P-CSCF",
+						slog.String("call_id", callID),
+						slog.String("err", err.Error()),
+					)
+				}
+			}
+		}
+		if bc != nil {
+			bc.Close()
+		}
+		s.finalizeCallOnce(ac, "cancelled", "local hangup")
+		s.notifyActiveCalls()
+		return
+	}
+
+	// Case 2: Inbound unanswered call -> send 603 Decline to IMS and CANCEL any ringing LAN SIP peer.
+	if (ac == nil || !ac.Answered) && ((bc != nil && bc.inboundReq != nil) || (ac != nil && ac.Direction == "in")) {
+		if bc != nil && bc.inboundReq != nil && bc.inboundReply != nil {
 			if err := bc.inboundReply(ua.BuildResponseForWithTag(bc.inboundReq, 603, "Decline", bc.localToTag)); err != nil {
 				s.logger.Warn("WebUI Softphone failed to send 603 Decline to IMS P-CSCF",
 					slog.String("call_id", callID),
 					slog.String("err", err.Error()),
 				)
 			}
+		} else if ac != nil && ac.PendingIMSReq != nil && ac.PendingIMSReply != nil {
+			if err := ac.PendingIMSReply(ua.BuildResponseForWithTag(ac.PendingIMSReq, 603, "Decline", ac.PendingIMSToTag)); err != nil {
+				s.logger.Warn("WebUI Softphone failed to send 603 Decline to IMS P-CSCF",
+					slog.String("call_id", callID),
+					slog.String("err", err.Error()),
+				)
+			}
 		}
+		if ac != nil {
+			if ac.PendingLANRTP != nil {
+				_ = ac.PendingLANRTP.Close()
+			}
+			if ac.LANPeer != nil && ac.PendingLANInv != nil {
+				if cancelMsg := buildLANCancelFromInvite(ac.PendingLANInv); cancelMsg != nil {
+					s.writeLocalSIP(ac.LANPeer, cancelMsg)
+				}
+			}
+		}
+		if bc != nil {
+			bc.Close()
+		}
+		s.finalizeCallOnce(ac, "rejected", "declined in browser")
+		if ac != nil || bc != nil {
+			s.notifyActiveCalls()
+		}
+		return
+	}
+
+	// Case 3: Established call -> close audio and send BYE to IMS.
+	if bc != nil {
 		bc.Close()
 	}
-	if ac != nil && ac.Answered && lb != nil && lb.IMS != nil && ac.IMSPeerURI != "" {
-		bye := &ua.Message{Method: "BYE", RequestURI: ac.IMSPeerURI}
-		lb.IMS.DecorateInDialogRequest(bye, ac.IMSRoutes, true)
-		bye.SetHeader("From", ac.IMSFrom)
-		bye.SetHeader("To", ac.IMSTo)
-		bye.SetHeader("Call-ID", callID)
-		bye.SetHeader("CSeq", fmt.Sprintf("%d BYE", lb.IMS.NextCSeq()))
-		if err := lb.IMS.WriteProtected(bye); err != nil {
-			s.logger.Warn("WebUI Softphone failed to send BYE to IMS P-CSCF",
-				slog.String("call_id", callID),
-				slog.String("err", err.Error()),
-			)
-		}
+	if ac != nil && ac.Answered {
+		s.sendIMSBYE(lb, ac.IMSPeerURI, ac.IMSFrom, ac.IMSTo, callID, ac.IMSRoutes)
+		s.finalizeCallOnce(ac, "ended", "local hangup")
+		s.notifyActiveCalls()
+		return
+	}
+	if bc != nil || ac != nil {
+		s.notifyActiveCalls()
 	}
 }
 

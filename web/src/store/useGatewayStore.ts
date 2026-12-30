@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type {
+  ActiveCall,
   CallRecord,
   LineConfig,
   LineStatus,
@@ -35,6 +36,7 @@ interface GatewayState {
   lastSMSSeq: number;
   lastSMSEvent: MessageRecord | null;
   calls: CallRecord[];
+  activeCalls: ActiveCall[];
   defaultUserAgent: string;
   globalSocks5: SOCKS5Config;
   language: Language;
@@ -52,6 +54,8 @@ interface GatewayState {
   notifySMSEvent: (rec: MessageRecord) => void;
   setIncomingCall: (c: IncomingCallAlert | null) => void;
   setCalls: (c: CallRecord[]) => void;
+  upsertCall: (c: CallRecord) => void;
+  applyActiveCalls: (list: ActiveCall[]) => void;
   setDefaultUserAgent: (ua: string) => void;
   setGlobalSocks5: (cfg: SOCKS5Config) => void;
   setLanguage: (language: Language) => void;
@@ -103,6 +107,7 @@ function resetAuthenticatedData() {
     incomingCall: null,
     lastSMSEvent: null,
     calls: [],
+    activeCalls: [],
   };
 }
 
@@ -133,6 +138,7 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
   lastSMSSeq: 0,
   lastSMSEvent: null,
   calls: [],
+  activeCalls: [],
   defaultUserAgent: 'iOS/26.6 iPhone',
   globalSocks5: { enabled: false, address: '', ip_family: 'prefer_ipv4' },
   language: DEFAULT_LANGUAGE,
@@ -202,6 +208,56 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
 
   setIncomingCall: (incomingCall) => set({ incomingCall }),
   setCalls: (calls) => set({ calls }),
+  upsertCall: (call) =>
+    set((state) => {
+      const idx = state.calls.findIndex((c) => c.id === call.id);
+      if (idx < 0) {
+        return { calls: [call, ...state.calls] };
+      }
+      const next = [...state.calls];
+      next[idx] = call;
+      return { calls: next };
+    }),
+  applyActiveCalls: (list) =>
+    set((state) => {
+      const now = Date.now();
+      const prevById = new Map(state.activeCalls.map((c) => [c.call_id, c]));
+      const next: ActiveCall[] = (list || []).map((c) => {
+        const prev = prevById.get(c.call_id);
+        let client_anchor_ms: number | undefined;
+        if (c.state === 'connected') {
+          if (prev && prev.state === 'connected' && prev.client_anchor_ms !== undefined) {
+            client_anchor_ms = prev.client_anchor_ms;
+          } else {
+            client_anchor_ms = now - Math.max(0, c.elapsed_ms ?? 0);
+          }
+        }
+        return { ...c, client_anchor_ms };
+      });
+
+      const ringingIn = next.find((c) => c.direction === 'in' && c.state === 'ringing');
+      let incomingCall = state.incomingCall;
+      if (incomingCall) {
+        const stillRinging = next.some(
+          (c) =>
+            c.call_id === incomingCall!.call_id &&
+            c.direction === 'in' &&
+            c.state === 'ringing',
+        );
+        if (!stillRinging) {
+          incomingCall = ringingIn
+            ? { call_id: ringingIn.call_id, line_id: ringingIn.line_id, caller: ringingIn.peer }
+            : null;
+        }
+      } else if (ringingIn) {
+        incomingCall = {
+          call_id: ringingIn.call_id,
+          line_id: ringingIn.line_id,
+          caller: ringingIn.peer,
+        };
+      }
+      return { activeCalls: next, incomingCall };
+    }),
   setDefaultUserAgent: (defaultUserAgent) => set({ defaultUserAgent }),
   setGlobalSocks5: (globalSocks5) => set({ globalSocks5 }),
   setLanguage: (language) => set({ language }),
@@ -292,7 +348,10 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
       apiFetch<{ lines: LineConfig[] }>('/api/lines').catch(() => ({ lines: [] })),
       apiFetch<{ threads: ThreadSummary[] }>('/api/messages/threads').catch(() => ({ threads: [] })),
       apiFetch<{ logs: LogEntry[] }>('/api/logs?limit=400').catch(() => ({ logs: [] })),
-      apiFetch<{ calls: CallRecord[] }>('/api/calls?limit=100').catch(() => ({ calls: [] })),
+      apiFetch<{ calls: CallRecord[]; active_calls?: ActiveCall[] }>('/api/calls?limit=100').catch(() => ({
+        calls: [],
+        active_calls: undefined,
+      })),
       apiFetch<{
         settings?: {
           language?: string;
@@ -315,6 +374,9 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
         ? normalizeLanguage(sData.settings.language)
         : get().language,
     });
+    if (Array.isArray(cData.active_calls)) {
+      get().applyActiveCalls(cData.active_calls);
+    }
     if (threadsSeq !== threadsReqSeq) {
       void get().refreshThreads();
     }
@@ -345,6 +407,10 @@ export function startRealtimeWebSocket() {
         switch (msg.type) {
           case 'init':
             if (msg.cards) s.setCards(msg.cards);
+            if (Array.isArray(msg.active_calls)) s.applyActiveCalls(msg.active_calls);
+            break;
+          case 'active_calls':
+            s.applyActiveCalls(msg.active_calls || []);
             break;
           case 'hal_event':
             if (msg.cards) s.setCards(msg.cards);
@@ -370,6 +436,7 @@ export function startRealtimeWebSocket() {
             s.setActiveTab('softphone');
             break;
           case 'call':
+            if (msg.call) s.upsertCall(msg.call);
             apiFetch<{ calls: CallRecord[] }>('/api/calls?limit=100')
               .then((d) => s.setCalls(d.calls || []))
               .catch(() => {});

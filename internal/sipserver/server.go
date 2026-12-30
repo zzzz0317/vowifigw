@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,10 +35,31 @@ type registeredContact struct {
 	UpdatedAt time.Time
 }
 
+// ActiveCallSnapshot describes an in-progress VoWiFi call for real-time WebUI display.
+type ActiveCallSnapshot struct {
+	CallID     string     `json:"call_id"`
+	DBRecordID int64      `json:"db_record_id,omitempty"`
+	LineID     string     `json:"line_id"`
+	Direction  string     `json:"direction"` // "in" | "out"
+	Peer       string     `json:"peer"`
+	Via        string     `json:"via"` // "" | "browser" | "sip"
+	SIPUser    string     `json:"sip_user,omitempty"`
+	State      string     `json:"state"` // "dialing" | "ringing" | "connected"
+	StartedAt  time.Time  `json:"started_at"`
+	AnsweredAt *time.Time `json:"answered_at,omitempty"`
+	ElapsedMs  int64      `json:"elapsed_ms,omitempty"`
+}
+
 type activeCall struct {
 	DBRecordID int64
 	LineID     string
 	Direction  string // "in" | "out"
+	Peer       string
+	Via        string // "" | "browser" | "sip"
+	SIPUser    string
+	State      string // "dialing" | "ringing" | "connected"
+	StartedAt  time.Time
+	AnsweredAt *time.Time
 	IMSCallID  string
 	LANCallID  string
 	LANFrom    string
@@ -51,13 +73,19 @@ type activeCall struct {
 	IMSSDPBody string
 	RTP        *media.RTPBridge
 	Answered   bool
-	// Pending inbound ring leg fields
-	PendingIMSSDP   media.SDPInfo
-	PendingIMSRTP   uint16
-	PendingIMSToTag string
-	PendingLANRTP   *net.UDPConn
-	PendingIMSReq   *ua.Message
-	PendingIMSReply func(*ua.Message) error
+	// Pending call legs while dialing/ringing
+	PendingIMSSDP     media.SDPInfo
+	PendingIMSRTP     uint16
+	PendingIMSToTag   string
+	PendingLANRTP     *net.UDPConn
+	PendingIMSReq     *ua.Message
+	PendingIMSReply   func(*ua.Message) error
+	PendingLANInv     *ua.Message
+	PendingLANReq     *ua.Message
+	PendingOutINVITE  *ua.Message
+	CancelInvite      context.CancelFunc
+	GotIMSProvisional bool
+	finalized         atomic.Bool
 }
 
 // Server implements a native SIP B2BUA (UDP/TCP/TLS) supporting BOTH:
@@ -84,6 +112,7 @@ type Server struct {
 	streams       map[*sipStream]struct{}
 	browserSinks  map[string]*BrowserAudioCall // callID -> active WebUI browser softphone audio session
 	onBrowserRing func(callID, lineID, caller string)
+	onActiveCalls func([]ActiveCallSnapshot)
 	nonces        *nonceStore
 	closed        bool
 }
@@ -146,6 +175,193 @@ func (s *Server) SetBrowserRingCallback(cb func(callID, lineID, caller string)) 
 	s.mu.Lock()
 	s.onBrowserRing = cb
 	s.mu.Unlock()
+}
+
+func (s *Server) SetActiveCallsCallback(cb func([]ActiveCallSnapshot)) {
+	s.mu.Lock()
+	s.onActiveCalls = cb
+	s.mu.Unlock()
+}
+
+// ActiveCalls returns a sorted snapshot of all currently active calls.
+func (s *Server) ActiveCalls() []ActiveCallSnapshot {
+	now := time.Now()
+	s.mu.RLock()
+	out := make([]ActiveCallSnapshot, 0, len(s.callsByIMS))
+	for _, ac := range s.callsByIMS {
+		snap := ActiveCallSnapshot{
+			CallID:     ac.IMSCallID,
+			DBRecordID: ac.DBRecordID,
+			LineID:     ac.LineID,
+			Direction:  ac.Direction,
+			Peer:       ac.Peer,
+			Via:        ac.Via,
+			SIPUser:    ac.SIPUser,
+			State:      ac.State,
+			StartedAt:  ac.StartedAt,
+		}
+		if ac.AnsweredAt != nil {
+			t := *ac.AnsweredAt
+			snap.AnsweredAt = &t
+			if elapsed := now.Sub(t).Milliseconds(); elapsed > 0 {
+				snap.ElapsedMs = elapsed
+			}
+		}
+		out = append(out, snap)
+	}
+	s.mu.RUnlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].StartedAt.Equal(out[j].StartedAt) {
+			return out[i].StartedAt.Before(out[j].StartedAt)
+		}
+		return out[i].CallID < out[j].CallID
+	})
+	return out
+}
+
+func (s *Server) notifyActiveCalls() {
+	s.mu.RLock()
+	cb := s.onActiveCalls
+	s.mu.RUnlock()
+	if cb == nil {
+		return
+	}
+	cb(s.ActiveCalls())
+}
+
+func (s *Server) recordAddCall(rec store.CallRecord) store.CallRecord {
+	if s.db != nil {
+		if saved, err := s.db.AddCall(context.Background(), rec); err == nil {
+			rec = saved
+		}
+	}
+	if s.onCallEv != nil {
+		s.onCallEv(rec)
+	}
+	return rec
+}
+
+func (s *Server) recordCallRinging(id int64) {
+	if s.db == nil || id <= 0 {
+		return
+	}
+	rec, changed, err := s.db.MarkCallRinging(context.Background(), id)
+	if err == nil && changed && s.onCallEv != nil {
+		s.onCallEv(rec)
+	}
+}
+
+func (s *Server) recordCallAnswered(id int64, via string, answeredAt time.Time) {
+	if s.db == nil || id <= 0 {
+		return
+	}
+	rec, err := s.db.MarkCallAnswered(context.Background(), id, via, answeredAt)
+	if err == nil && s.onCallEv != nil {
+		s.onCallEv(rec)
+	}
+}
+
+func (s *Server) finalizeCallOnce(ac *activeCall, status, reason string) {
+	if ac == nil || !ac.finalized.CompareAndSwap(false, true) {
+		return
+	}
+	if s.db == nil || ac.DBRecordID <= 0 {
+		return
+	}
+	rec, err := s.db.FinalizeCallAndGet(context.Background(), ac.DBRecordID, status, reason)
+	if err == nil && s.onCallEv != nil {
+		s.onCallEv(rec)
+	}
+}
+
+func (s *Server) sendIMSBYE(lb *LineBridge, peerURI, fromHdr, toHdr, callID string, routes []string) {
+	if lb == nil || lb.IMS == nil || peerURI == "" {
+		return
+	}
+	bye := &ua.Message{
+		Method:     "BYE",
+		RequestURI: peerURI,
+	}
+	lb.IMS.DecorateInDialogRequest(bye, routes, true)
+	bye.SetHeader("From", fromHdr)
+	bye.SetHeader("To", toHdr)
+	bye.SetHeader("Call-ID", callID)
+	bye.SetHeader("CSeq", fmt.Sprintf("%d BYE", lb.IMS.NextCSeq()))
+	if err := lb.IMS.WriteProtected(bye); err != nil {
+		s.logger.Warn("failed to send BYE to IMS P-CSCF",
+			slog.String("call_id", callID),
+			slog.String("err", err.Error()),
+		)
+	}
+}
+
+func buildIMSCancelFromInvite(inv *ua.Message) *ua.Message {
+	if inv == nil {
+		return nil
+	}
+	cseqNum, _ := inv.CSeq()
+	cancel := &ua.Message{
+		Method:     "CANCEL",
+		RequestURI: inv.RequestURI,
+	}
+	for _, v := range inv.HeaderValues("Via") {
+		cancel.AddHeader("Via", v)
+	}
+	for _, r := range inv.HeaderValues("Route") {
+		cancel.AddHeader("Route", r)
+	}
+	for _, name := range []string{
+		"Max-Forwards",
+		"From",
+		"To",
+		"Call-ID",
+		"Security-Verify",
+		"Require",
+		"Proxy-Require",
+		"P-Access-Network-Info",
+		"User-Agent",
+	} {
+		if val := inv.Header(name); val != "" {
+			cancel.SetHeader(name, val)
+		}
+	}
+	cancel.SetHeader("CSeq", fmt.Sprintf("%d CANCEL", cseqNum))
+	return cancel
+}
+
+func buildLANCancelFromInvite(lanInv *ua.Message) *ua.Message {
+	if lanInv == nil {
+		return nil
+	}
+	cseqNum, _ := lanInv.CSeq()
+	cancel := &ua.Message{
+		Method:     "CANCEL",
+		RequestURI: lanInv.RequestURI,
+	}
+	for _, v := range lanInv.HeaderValues("Via") {
+		cancel.AddHeader("Via", v)
+	}
+	for _, name := range []string{"Max-Forwards", "From", "To", "Call-ID"} {
+		if val := lanInv.Header(name); val != "" {
+			cancel.SetHeader(name, val)
+		}
+	}
+	cancel.SetHeader("CSeq", fmt.Sprintf("%d CANCEL", cseqNum))
+	return cancel
+}
+
+func sipStatusToCallDisposition(statusCode int) string {
+	switch statusCode {
+	case 486, 600:
+		return "busy"
+	case 603:
+		return "rejected"
+	case 487:
+		return "cancelled"
+	default:
+		return "failed"
+	}
 }
 
 // Start binds the main unified SIP UDP/TCP/TLS listeners (plus any configured
@@ -249,9 +465,45 @@ func (s *Server) RegisterActiveLine(lb *LineBridge) {
 }
 
 func (s *Server) UnregisterActiveLine(lineID string) {
+	var droppedCalls []*activeCall
+	var droppedBCs []*BrowserAudioCall
 	s.mu.Lock()
 	delete(s.lines, lineID)
+	for cid, ac := range s.callsByIMS {
+		if ac.LineID == lineID {
+			delete(s.callsByIMS, cid)
+			if ac.LANCallID != "" {
+				delete(s.callsByLAN, ac.LANCallID)
+			}
+			droppedCalls = append(droppedCalls, ac)
+		}
+	}
+	for cid, bc := range s.browserSinks {
+		if bc.LineID == lineID {
+			delete(s.browserSinks, cid)
+			droppedBCs = append(droppedBCs, bc)
+		}
+	}
 	s.mu.Unlock()
+
+	for _, bc := range droppedBCs {
+		bc.Close()
+	}
+	for _, ac := range droppedCalls {
+		if ac.CancelInvite != nil {
+			ac.CancelInvite()
+		}
+		if ac.RTP != nil {
+			ac.RTP.Close()
+		}
+		if ac.PendingLANRTP != nil {
+			_ = ac.PendingLANRTP.Close()
+		}
+		s.finalizeCallOnce(ac, "ended", "line disconnected")
+	}
+	if len(droppedCalls) > 0 || len(droppedBCs) > 0 {
+		s.notifyActiveCalls()
+	}
 }
 
 func (s *Server) Close() {
@@ -474,19 +726,17 @@ func (s *Server) handleLocalOutboundInvite(peer localSIPPeer, lineCfg config.Lin
 		slog.Int("ims_rtp_port", int(imsRTPPort)),
 	)
 
-	callRec, _ := s.db.AddCall(context.Background(), store.CallRecord{
+	startedAt := time.Now().UTC()
+	callRec := s.recordAddCall(store.CallRecord{
 		LineID:    lineCfg.ID,
 		IMSI:      lineCfg.IMSI,
 		Direction: "out",
 		Peer:      dialNum,
 		SIPCallID: req.CallID(),
+		Via:       "sip",
 		Status:    "dialing",
+		StartedAt: startedAt,
 	})
-	if s.onCallEv != nil {
-		s.onCallEv(callRec)
-	}
-
-	s.writeLocalSIP(peer, ua.BuildResponseFor(req, 180, "Ringing"))
 
 	realm := lineCfg.IMSRealm()
 	imsCallID := "call-" + ua.RandomHex(10) + "@" + realm
@@ -515,31 +765,84 @@ func (s *Server) handleLocalOutboundInvite(peer localSIPPeer, lineCfg config.Lin
 	ctx, cancel := context.WithTimeout(context.Background(), s.cfgMgr.Snapshot().SIP.RingTimeout)
 	defer cancel()
 
+	ac := &activeCall{
+		DBRecordID:       callRec.ID,
+		LineID:           lineCfg.ID,
+		Direction:        "out",
+		Peer:             dialNum,
+		Via:              "sip",
+		SIPUser:          fromUser,
+		State:            "dialing",
+		StartedAt:        startedAt,
+		IMSCallID:        imsCallID,
+		LANCallID:        req.CallID(),
+		LANFrom:          req.Header("From"),
+		LANTo:            req.Header("To"),
+		LANContact:       extractContactOrDefault(req, ""),
+		LANPeer:          peer,
+		PendingLANRTP:    lanRTPConn,
+		PendingLANReq:    req,
+		PendingOutINVITE: inv,
+		CancelInvite:     cancel,
+	}
+	s.mu.Lock()
+	s.callsByIMS[imsCallID] = ac
+	s.callsByLAN[req.CallID()] = ac
+	s.mu.Unlock()
+	s.notifyActiveCalls()
+
 	var earlyAnswerSDP []byte
-	imsResp, txErr := lb.IMS.SendInviteAndWait(ctx, inv, s.cfgMgr.Snapshot().SIP.RingTimeout, captureIMSProvisionalSDP(&earlyAnswerSDP))
+	captureSDP := captureIMSProvisionalSDP(&earlyAnswerSDP)
+	imsResp, txErr := lb.IMS.SendInviteAndWait(ctx, inv, s.cfgMgr.Snapshot().SIP.RingTimeout, func(prov *ua.Message) {
+		captureSDP(prov)
+		becameRinging := false
+		s.mu.Lock()
+		ac.GotIMSProvisional = true
+		if prov != nil && prov.StatusCode >= 180 && prov.StatusCode < 200 && ac.State == "dialing" {
+			ac.State = "ringing"
+			becameRinging = true
+		}
+		s.mu.Unlock()
+		if becameRinging {
+			s.writeLocalSIP(peer, ua.BuildResponseFor(req, 180, "Ringing"))
+			s.recordCallRinging(callRec.ID)
+			s.notifyActiveCalls()
+		}
+	})
 	if txErr != nil || imsResp.StatusCode != 200 {
+		s.mu.Lock()
+		if s.callsByIMS[imsCallID] == ac {
+			delete(s.callsByIMS, imsCallID)
+		}
+		if s.callsByLAN[req.CallID()] == ac {
+			delete(s.callsByLAN, req.CallID())
+		}
+		s.mu.Unlock()
 		_ = lanRTPConn.Close()
+		s.notifyActiveCalls()
+		if ac.finalized.Load() {
+			return
+		}
 		status := "failed"
+		reason := "call unanswered or rejected"
 		if txErr != nil {
+			reason = txErr.Error()
 			s.logger.Warn("outbound IMS INVITE failed",
 				slog.String("line_id", lineCfg.ID),
 				slog.String("ims_call_id", imsCallID),
 				slog.String("err", txErr.Error()),
 			)
 		} else if imsResp != nil {
+			reason = fmt.Sprintf("SIP %d %s", imsResp.StatusCode, imsResp.Reason)
 			s.logger.Info("outbound IMS INVITE received non-200 response",
 				slog.String("line_id", lineCfg.ID),
 				slog.String("ims_call_id", imsCallID),
 				slog.Int("status", imsResp.StatusCode),
 				slog.String("reason", imsResp.Reason),
 			)
-			if imsResp.StatusCode == 486 || imsResp.StatusCode == 600 {
-				status = "busy"
-			} else if imsResp.StatusCode == 603 {
-				status = "rejected"
-			}
+			status = sipStatusToCallDisposition(imsResp.StatusCode)
 		}
-		_ = s.db.FinalizeCall(context.Background(), callRec.ID, status, "")
+		s.finalizeCallOnce(ac, status, reason)
 		// Always return non-retryable 603 Decline to LAN SIP client (prevents MicroSIP infinite auto-redial on 480!)
 		s.writeLocalSIP(peer, ua.BuildResponseFor(req, 603, "Decline"))
 		return
@@ -547,9 +850,10 @@ func (s *Server) handleLocalOutboundInvite(peer localSIPPeer, lineCfg config.Lin
 
 	// Send SIP ACK to IMS using reversed dialog Record-Route set (RFC 3261 §12.1.2)!
 	dialogRoutes := ua.ExtractDialogRouteSet(imsResp, true)
+	peerContact := extractContactOrDefault(imsResp, targetURI)
 	ack := &ua.Message{
 		Method:     "ACK",
-		RequestURI: extractContactOrDefault(imsResp, targetURI),
+		RequestURI: peerContact,
 	}
 	lb.IMS.DecorateInDialogRequest(ack, dialogRoutes, true)
 	ack.SetHeader("From", fromHeader)
@@ -574,7 +878,18 @@ func (s *Server) handleLocalOutboundInvite(peer localSIPPeer, lineCfg config.Lin
 			slog.String("err", serr.Error()),
 			slog.String("raw_sdp", string(answerSDP)),
 		)
+		s.mu.Lock()
+		if s.callsByIMS[imsCallID] == ac {
+			delete(s.callsByIMS, imsCallID)
+		}
+		if s.callsByLAN[req.CallID()] == ac {
+			delete(s.callsByLAN, req.CallID())
+		}
+		s.mu.Unlock()
 		_ = lanRTPConn.Close()
+		s.sendIMSBYE(lb, peerContact, fromHeader, imsResp.Header("To"), imsCallID, dialogRoutes)
+		s.finalizeCallOnce(ac, "failed", "invalid carrier SDP")
+		s.notifyActiveCalls()
 		s.writeLocalSIP(peer, ua.BuildResponseFor(req, 502, "Invalid Carrier SDP"))
 		return
 	}
@@ -587,43 +902,23 @@ func (s *Server) handleLocalOutboundInvite(peer localSIPPeer, lineCfg config.Lin
 			slog.String("ims_call_id", imsCallID),
 			slog.String("err", berr.Error()),
 		)
+		s.mu.Lock()
+		if s.callsByIMS[imsCallID] == ac {
+			delete(s.callsByIMS, imsCallID)
+		}
+		if s.callsByLAN[req.CallID()] == ac {
+			delete(s.callsByLAN, req.CallID())
+		}
+		s.mu.Unlock()
 		_ = lanRTPConn.Close()
+		s.sendIMSBYE(lb, peerContact, fromHeader, imsResp.Header("To"), imsCallID, dialogRoutes)
+		s.finalizeCallOnce(ac, "failed", "media bridge failed")
+		s.notifyActiveCalls()
 		s.writeLocalSIP(peer, ua.BuildResponseFor(req, 500, "Media Bridge Failed"))
 		return
 	}
 
-	ac := &activeCall{
-		DBRecordID: callRec.ID,
-		LineID:     lineCfg.ID,
-		Direction:  "out",
-		IMSCallID:  imsCallID,
-		LANCallID:  req.CallID(),
-		LANFrom:    req.Header("From"),
-		LANTo:      req.Header("To"),
-		LANContact: extractContactOrDefault(req, ""),
-		LANPeer:    peer,
-		IMSPeerURI: extractContactOrDefault(imsResp, targetURI),
-		IMSFrom:    fromHeader,
-		IMSTo:      imsResp.Header("To"),
-		IMSRoutes:  dialogRoutes,
-		IMSSDPBody: imsOffer,
-		RTP:        bridge,
-		Answered:   true,
-	}
-	s.mu.Lock()
-	s.callsByIMS[imsCallID] = ac
-	s.callsByLAN[req.CallID()] = ac
-	s.mu.Unlock()
-
-	_ = s.db.FinalizeCall(context.Background(), callRec.ID, "answered", "")
-	s.logger.Info("outbound VoWiFi call answered",
-		slog.String("line_id", lineCfg.ID),
-		slog.String("ims_call_id", imsCallID),
-		slog.String("lan_call_id", req.CallID()),
-		slog.String("ims_sdp_addr", imsSDP.Addr.String()),
-		slog.Int("ims_sdp_port", int(imsSDP.Port)),
-	)
-
+	answeredAt := time.Now().UTC()
 	advIP := s.cfgMgr.Snapshot().Server.AdvertiseAddress
 	if advIP == "" {
 		advIP = config.DetectPrimaryLANIPv4()
@@ -632,13 +927,41 @@ func (s *Server) handleLocalOutboundInvite(peer localSIPPeer, lineCfg config.Lin
 	okResp.AddHeader("Contact", fmt.Sprintf("<%s>", peerLocalURI(peer, advIP, "vowifi")))
 	okResp.AddHeader("Content-Type", "application/sdp")
 	okResp.Body = []byte(media.BuildLocalSIPSDP(advIP, hostRTPPort))
+
 	s.mu.Lock()
-	if current := s.callsByLAN[req.CallID()]; current == ac {
-		// The 200 OK carries the gateway's local To tag for this dialog. Store
-		// it so a later BYE from the IMS side uses the correct direction/tag.
-		ac.LANTo = okResp.Header("To")
+	if s.callsByIMS[imsCallID] != ac {
+		s.mu.Unlock()
+		bridge.Close()
+		s.sendIMSBYE(lb, peerContact, fromHeader, imsResp.Header("To"), imsCallID, dialogRoutes)
+		return
 	}
+	ac.Answered = true
+	ac.State = "connected"
+	ac.AnsweredAt = &answeredAt
+	ac.PendingLANRTP = nil
+	ac.PendingLANReq = nil
+	ac.PendingOutINVITE = nil
+	ac.CancelInvite = nil
+	ac.RTP = bridge
+	// The 200 OK carries the gateway's local To tag for this dialog. Store
+	// it so a later BYE from the IMS side uses the correct direction/tag.
+	ac.LANTo = okResp.Header("To")
+	ac.IMSPeerURI = peerContact
+	ac.IMSFrom = fromHeader
+	ac.IMSTo = imsResp.Header("To")
+	ac.IMSRoutes = dialogRoutes
+	ac.IMSSDPBody = imsOffer
 	s.mu.Unlock()
+
+	s.recordCallAnswered(callRec.ID, "sip", answeredAt)
+	s.notifyActiveCalls()
+	s.logger.Info("outbound VoWiFi call answered",
+		slog.String("line_id", lineCfg.ID),
+		slog.String("ims_call_id", imsCallID),
+		slog.String("lan_call_id", req.CallID()),
+		slog.String("ims_sdp_addr", imsSDP.Addr.String()),
+		slog.Int("ims_sdp_port", int(imsSDP.Port)),
+	)
 	s.writeLocalSIP(peer, okResp)
 }
 
@@ -750,17 +1073,17 @@ func (s *Server) HandleInboundIMSRequest(line config.LineConfig, lb *LineBridge,
 			caller = extractSIPUsername(req.Header("From"))
 		}
 
-		callRec, _ := s.db.AddCall(context.Background(), store.CallRecord{
+		startedAt := time.Now().UTC()
+		callRec := s.recordAddCall(store.CallRecord{
 			LineID:    line.ID,
 			IMSI:      line.IMSI,
 			Direction: "in",
 			Peer:      caller,
 			SIPCallID: req.CallID(),
+			Via:       "",
 			Status:    "ringing",
+			StartedAt: startedAt,
 		})
-		if s.onCallEv != nil {
-			s.onCallEv(callRec)
-		}
 		toTag := ua.RandomHex(6)
 		ring180 := ua.BuildResponseForWithTag(req, 180, "Ringing", toTag)
 		if lb != nil && lb.IMS != nil {
@@ -775,8 +1098,22 @@ func (s *Server) HandleInboundIMSRequest(line config.LineConfig, lb *LineBridge,
 			)
 		}
 
-		// Notify WebUI browser softphone AND ring any registered external LAN SIP clients!
+		// Track inbound ringing call even if no external LAN SIP contact is registered.
+		ac := &activeCall{
+			DBRecordID:      callRec.ID,
+			LineID:          line.ID,
+			Direction:       "in",
+			Peer:            caller,
+			Via:             "",
+			State:           "ringing",
+			StartedAt:       startedAt,
+			IMSCallID:       req.CallID(),
+			PendingIMSToTag: toTag,
+			PendingIMSReq:   req,
+			PendingIMSReply: replyFn,
+		}
 		s.mu.Lock()
+		s.callsByIMS[req.CallID()] = ac
 		ringCB := s.onBrowserRing
 		if ringCB != nil {
 			s.browserSinks[req.CallID()] = &BrowserAudioCall{
@@ -825,12 +1162,12 @@ func (s *Server) HandleInboundIMSRequest(line config.LineConfig, lb *LineBridge,
 			)
 		}
 
+		if targetContact != nil {
+			s.ringExternalSIPClient(line, lb, ac, req, replyFn, targetContact, caller, toTag)
+		}
+		s.notifyActiveCalls()
 		if ringCB != nil {
 			ringCB(req.CallID(), line.ID, caller)
-		}
-
-		if targetContact != nil {
-			s.ringExternalSIPClient(line, lb, req, replyFn, targetContact, caller, callRec.ID, toTag)
 		}
 
 	default:
@@ -843,7 +1180,7 @@ func (s *Server) HandleInboundIMSRequest(line config.LineConfig, lb *LineBridge,
 	}
 }
 
-func (s *Server) ringExternalSIPClient(line config.LineConfig, lb *LineBridge, imsReq *ua.Message, imsReply func(*ua.Message) error, ct *registeredContact, caller string, dbID int64, toTag string) {
+func (s *Server) ringExternalSIPClient(line config.LineConfig, lb *LineBridge, ac *activeCall, imsReq *ua.Message, imsReply func(*ua.Message) error, ct *registeredContact, caller string, toTag string) {
 	imsSDP, err := media.ParseSDP(string(imsReq.Body))
 	if err != nil {
 		s.logger.Warn("failed to parse carrier SDP in inbound IMS INVITE",
@@ -895,25 +1232,24 @@ func (s *Server) ringExternalSIPClient(line config.LineConfig, lb *LineBridge, i
 
 	imsRTPPort := uint16(30000 + (hostRTPPort % 10000))
 
-	ac := &activeCall{
-		DBRecordID:      dbID,
-		LineID:          line.ID,
-		Direction:       "in",
-		IMSCallID:       imsReq.CallID(),
-		LANCallID:       lanCID,
-		LANFrom:         lanInv.Header("From"),
-		LANTo:           lanInv.Header("To"),
-		LANPeer:         ct.Peer,
-		PendingIMSSDP:   imsSDP,
-		PendingIMSRTP:   imsRTPPort,
-		PendingIMSToTag: toTag,
-		PendingLANRTP:   lanRTPConn,
-		PendingIMSReq:   imsReq,
-		PendingIMSReply: imsReply,
-	}
-
 	s.mu.Lock()
-	s.callsByIMS[imsReq.CallID()] = ac
+	if s.callsByIMS[imsReq.CallID()] != ac || ac.Answered {
+		s.mu.Unlock()
+		_ = lanRTPConn.Close()
+		return
+	}
+	ac.SIPUser = ct.Username
+	ac.LANCallID = lanCID
+	ac.LANFrom = lanInv.Header("From")
+	ac.LANTo = lanInv.Header("To")
+	ac.LANPeer = ct.Peer
+	ac.PendingLANInv = lanInv
+	ac.PendingIMSSDP = imsSDP
+	ac.PendingIMSRTP = imsRTPPort
+	ac.PendingIMSToTag = toTag
+	ac.PendingLANRTP = lanRTPConn
+	ac.PendingIMSReq = imsReq
+	ac.PendingIMSReply = imsReply
 	s.callsByLAN[lanCID] = ac
 	s.mu.Unlock()
 
@@ -982,6 +1318,15 @@ func (s *Server) handleLocalSIPResponse(resp *ua.Message) {
 			slog.Int("status", resp.StatusCode),
 			slog.String("reason", resp.Reason),
 		)
+		s.mu.Lock()
+		delete(s.callsByLAN, ac.LANCallID)
+		delete(s.callsByIMS, ac.IMSCallID)
+		bc := s.browserSinks[ac.IMSCallID]
+		delete(s.browserSinks, ac.IMSCallID)
+		s.mu.Unlock()
+		if bc != nil {
+			bc.Close()
+		}
 		// External LAN SIP client declined/busy
 		if ac.PendingLANRTP != nil {
 			_ = ac.PendingLANRTP.Close()
@@ -994,11 +1339,8 @@ func (s *Server) handleLocalSIPResponse(resp *ua.Message) {
 				)
 			}
 		}
-		_ = s.db.FinalizeCall(context.Background(), ac.DBRecordID, "rejected", "declined by local SIP client")
-		s.mu.Lock()
-		delete(s.callsByLAN, ac.LANCallID)
-		delete(s.callsByIMS, ac.IMSCallID)
-		s.mu.Unlock()
+		s.finalizeCallOnce(ac, "rejected", "declined by local SIP client")
+		s.notifyActiveCalls()
 		return
 	}
 
@@ -1078,19 +1420,42 @@ func (s *Server) handleLocalSIPResponse(resp *ua.Message) {
 		}
 	}
 
+	answeredAt := time.Now().UTC()
 	s.mu.Lock()
+	bc := s.browserSinks[ac.IMSCallID]
+	delete(s.browserSinks, ac.IMSCallID)
+	if s.callsByIMS[ac.IMSCallID] != ac {
+		s.mu.Unlock()
+		if bc != nil {
+			bc.Close()
+		}
+		bridge.Close()
+		return
+	}
+	imsReq := ac.PendingIMSReq
 	ac.Answered = true
+	ac.Via = "sip"
+	ac.State = "connected"
+	ac.AnsweredAt = &answeredAt
 	ac.RTP = bridge
 	ac.LANTo = resp.Header("To")
 	ac.LANContact = lanContact
-	ac.IMSPeerURI = extractContactOrDefault(ac.PendingIMSReq, "")
+	ac.IMSPeerURI = extractContactOrDefault(imsReq, "")
 	ac.IMSFrom = ims200.Header("To")
-	ac.IMSTo = ac.PendingIMSReq.Header("From")
-	ac.IMSRoutes = ua.ExtractDialogRouteSet(ac.PendingIMSReq, false)
+	ac.IMSTo = imsReq.Header("From")
+	ac.IMSRoutes = ua.ExtractDialogRouteSet(imsReq, false)
 	ac.IMSSDPBody = ims200Body
+	ac.PendingLANRTP = nil
+	ac.PendingIMSReq = nil
+	ac.PendingIMSReply = nil
+	ac.PendingLANInv = nil
 	s.mu.Unlock()
 
-	_ = s.db.FinalizeCall(context.Background(), ac.DBRecordID, "answered", "")
+	if bc != nil {
+		bc.Close()
+	}
+	s.recordCallAnswered(ac.DBRecordID, "sip", answeredAt)
+	s.notifyActiveCalls()
 }
 
 func (s *Server) teardownCallFromLAN(lanCallID, lineID, fromUser string) (int, string) {
@@ -1110,6 +1475,37 @@ func (s *Server) teardownCallFromLAN(lanCallID, lineID, fromUser string) (int, s
 	lb := s.lines[ac.LineID]
 	s.mu.Unlock()
 
+	if !ac.Answered && ac.Direction == "out" {
+		s.logger.Info("cancelling unanswered outbound call from LAN side",
+			slog.String("line_id", ac.LineID),
+			slog.String("ims_call_id", ac.IMSCallID),
+			slog.String("lan_call_id", ac.LANCallID),
+		)
+		if ac.CancelInvite != nil {
+			ac.CancelInvite()
+		}
+		if ac.PendingLANRTP != nil {
+			_ = ac.PendingLANRTP.Close()
+		}
+		if ac.GotIMSProvisional && ac.PendingOutINVITE != nil && lb != nil && lb.IMS != nil {
+			if cancelMsg := buildIMSCancelFromInvite(ac.PendingOutINVITE); cancelMsg != nil {
+				if err := lb.IMS.WriteProtected(cancelMsg); err != nil {
+					s.logger.Warn("failed to send CANCEL to IMS P-CSCF",
+						slog.String("line_id", ac.LineID),
+						slog.String("ims_call_id", ac.IMSCallID),
+						slog.String("err", err.Error()),
+					)
+				}
+			}
+		}
+		if ac.PendingLANReq != nil && ac.LANPeer != nil {
+			s.writeLocalSIP(ac.LANPeer, ua.BuildResponseFor(ac.PendingLANReq, 487, "Request Terminated"))
+		}
+		s.finalizeCallOnce(ac, "cancelled", "local hangup")
+		s.notifyActiveCalls()
+		return 200, "OK"
+	}
+
 	s.logger.Info("tearing down call from LAN side",
 		slog.String("line_id", ac.LineID),
 		slog.String("ims_call_id", ac.IMSCallID),
@@ -1119,25 +1515,9 @@ func (s *Server) teardownCallFromLAN(lanCallID, lineID, fromUser string) (int, s
 	if ac.RTP != nil {
 		ac.RTP.Close()
 	}
-	_ = s.db.FinalizeCall(context.Background(), ac.DBRecordID, "ended", "local hangup")
-	if lb != nil && lb.IMS != nil && ac.IMSPeerURI != "" {
-		bye := &ua.Message{
-			Method:     "BYE",
-			RequestURI: ac.IMSPeerURI,
-		}
-		lb.IMS.DecorateInDialogRequest(bye, ac.IMSRoutes, true)
-		bye.SetHeader("From", ac.IMSFrom)
-		bye.SetHeader("To", ac.IMSTo)
-		bye.SetHeader("Call-ID", ac.IMSCallID)
-		bye.SetHeader("CSeq", fmt.Sprintf("%d BYE", lb.IMS.NextCSeq()))
-		if err := lb.IMS.WriteProtected(bye); err != nil {
-			s.logger.Warn("failed to send BYE to IMS P-CSCF",
-				slog.String("line_id", ac.LineID),
-				slog.String("ims_call_id", ac.IMSCallID),
-				slog.String("err", err.Error()),
-			)
-		}
-	}
+	s.finalizeCallOnce(ac, "ended", "local hangup")
+	s.notifyActiveCalls()
+	s.sendIMSBYE(lb, ac.IMSPeerURI, ac.IMSFrom, ac.IMSTo, ac.IMSCallID, ac.IMSRoutes)
 	return 200, "OK"
 }
 
@@ -1146,7 +1526,9 @@ func (s *Server) teardownCallFromIMS(imsCallID string) {
 	ac := s.callsByIMS[imsCallID]
 	if ac != nil {
 		delete(s.callsByIMS, imsCallID)
-		delete(s.callsByLAN, ac.LANCallID)
+		if ac.LANCallID != "" {
+			delete(s.callsByLAN, ac.LANCallID)
+		}
 	}
 	bc := s.browserSinks[imsCallID]
 	delete(s.browserSinks, imsCallID)
@@ -1156,8 +1538,31 @@ func (s *Server) teardownCallFromIMS(imsCallID string) {
 		bc.Close()
 	}
 	if ac == nil {
+		if bc != nil {
+			s.notifyActiveCalls()
+		}
 		return
 	}
+
+	if !ac.Answered && (ac.PendingIMSReq != nil || ac.PendingLANInv != nil) {
+		s.logger.Info("inbound ringing call cancelled from IMS side",
+			slog.String("line_id", ac.LineID),
+			slog.String("ims_call_id", ac.IMSCallID),
+			slog.String("lan_call_id", ac.LANCallID),
+		)
+		if ac.PendingLANRTP != nil {
+			_ = ac.PendingLANRTP.Close()
+		}
+		if ac.LANPeer != nil && ac.PendingLANInv != nil {
+			if cancelMsg := buildLANCancelFromInvite(ac.PendingLANInv); cancelMsg != nil {
+				s.writeLocalSIP(ac.LANPeer, cancelMsg)
+			}
+		}
+		s.finalizeCallOnce(ac, "missed", "caller cancelled")
+		s.notifyActiveCalls()
+		return
+	}
+
 	s.logger.Info("tearing down call from IMS side",
 		slog.String("line_id", ac.LineID),
 		slog.String("ims_call_id", ac.IMSCallID),
@@ -1167,7 +1572,8 @@ func (s *Server) teardownCallFromIMS(imsCallID string) {
 	if ac.RTP != nil {
 		ac.RTP.Close()
 	}
-	_ = s.db.FinalizeCall(context.Background(), ac.DBRecordID, "ended", "remote hangup")
+	s.finalizeCallOnce(ac, "ended", "remote hangup")
+	s.notifyActiveCalls()
 	if ac.LANPeer != nil {
 		lanTarget := ac.LANContact
 		if lanTarget == "" {

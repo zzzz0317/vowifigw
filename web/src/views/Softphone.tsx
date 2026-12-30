@@ -1,20 +1,44 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Phone, PhoneCall, PhoneIncoming, PhoneOff, Volume2 } from 'lucide-react';
+import { Phone, PhoneCall, PhoneIncoming, PhoneOff, PhoneOutgoing, Volume2 } from 'lucide-react';
 import { useGatewayStore } from '../store/useGatewayStore';
 import { useT } from '../i18n/useT';
+import type { ActiveCall, CallRecord } from '../types';
+
+type LocalCallState = 'idle' | 'dialing' | 'ringing' | 'connected';
+
+interface BrowserCallMeta {
+  peer: string;
+  lineId: string;
+  direction: 'in' | 'out';
+}
+
+function formatDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (hrs > 0) return `${pad(hrs)}:${pad(mins)}:${pad(secs)}`;
+  return `${pad(mins)}:${pad(secs)}`;
+}
 
 export const Softphone: React.FC = () => {
   const t = useT();
-  const { lines, calls, incomingCall, setIncomingCall } = useGatewayStore();
+  const { lines, calls, activeCalls, incomingCall, setIncomingCall } = useGatewayStore();
   const [selectedLineID, setSelectedLineID] = useState('');
   const [dialNumber, setDialNumber] = useState('');
-  const [callState, setCallState] = useState<'idle' | 'dialing' | 'connected'>('idle');
+  const [callState, setCallState] = useState<LocalCallState>('idle');
+  const [browserCallMeta, setBrowserCallMeta] = useState<BrowserCallMeta | null>(null);
+  const [browserAnsweredAtMs, setBrowserAnsweredAtMs] = useState<number | null>(null);
+  const [micDenied, setMicDenied] = useState(false);
   const [statusText, setStatusText] = useState(() => t('softphone.ready'));
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const wsRef = useRef<WebSocket | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const playTimeRef = useRef<number>(0);
+  const browserAnsweredAtRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (!selectedLineID && lines.length > 0) {
@@ -29,9 +53,21 @@ export const Softphone: React.FC = () => {
     };
   }, []);
 
+  const hasTickingCall =
+    callState === 'connected' ||
+    activeCalls.some((c) => c.state === 'connected') ||
+    calls.some((c) => c.status === 'answered' && !!c.answered_at);
+
+  useEffect(() => {
+    if (!hasTickingCall) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 250);
+    return () => window.clearInterval(timer);
+  }, [hasTickingCall]);
+
   const cleanupAudioAndWS = () => {
     if (micStreamRef.current) {
-      micStreamRef.current.getTracks().forEach((t) => t.stop());
+      micStreamRef.current.getTracks().forEach((tr) => tr.stop());
       micStreamRef.current = null;
     }
     if (audioCtxRef.current) {
@@ -43,6 +79,14 @@ export const Softphone: React.FC = () => {
       wsRef.current = null;
     }
     playTimeRef.current = 0;
+  };
+
+  const resetLocalCall = () => {
+    setCallState('idle');
+    browserAnsweredAtRef.current = null;
+    setBrowserAnsweredAtMs(null);
+    setBrowserCallMeta(null);
+    setMicDenied(false);
   };
 
   const openAudioPipeline = async (onReady: (ws: WebSocket) => void) => {
@@ -59,9 +103,10 @@ export const Softphone: React.FC = () => {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         micStreamRef.current = stream;
+        setMicDenied(false);
         const src = ctx.createMediaStreamSource(stream);
         const proc = ctx.createScriptProcessor(256, 1, 1);
-        let pcmAcc: number[] = [];
+        const pcmAcc: number[] = [];
 
         proc.onaudioprocess = (e) => {
           if (ws.readyState !== WebSocket.OPEN) return;
@@ -83,6 +128,7 @@ export const Softphone: React.FC = () => {
         src.connect(proc);
         proc.connect(ctx.destination);
       } catch {
+        setMicDenied(true);
         setStatusText(t('softphone.micDenied'));
       }
       onReady(ws);
@@ -105,51 +151,97 @@ export const Softphone: React.FC = () => {
         if (playTimeRef.current < now) playTimeRef.current = now + 0.02;
         node.start(playTimeRef.current);
         playTimeRef.current += audioBuf.duration;
-        setCallState('connected');
         return;
       }
       try {
         const msg = JSON.parse(ev.data);
         if (msg.event === 'dialing') {
           setCallState('dialing');
+          browserAnsweredAtRef.current = null;
+          setBrowserAnsweredAtMs(null);
           setStatusText(t('softphone.dialing'));
+        } else if (msg.event === 'ringing') {
+          setCallState('ringing');
+          setStatusText(t('softphone.ringingOut'));
         } else if (msg.event === 'connected') {
+          const ts = Date.now();
+          browserAnsweredAtRef.current = ts;
+          setBrowserAnsweredAtMs(ts);
+          setNowMs(ts);
           setCallState('connected');
           setStatusText(t('softphone.connected'));
         } else if (msg.event === 'ended' || msg.event === 'error') {
-          setCallState('idle');
-          setStatusText(msg.error || msg.reason || t('softphone.ended'));
+          const ansTs = browserAnsweredAtRef.current;
+          if (ansTs !== null) {
+            const duration = formatDuration(Date.now() - ansTs);
+            setStatusText(t('softphone.endedWithDuration', { duration }));
+          } else {
+            setStatusText(msg.error || msg.reason || t('softphone.ended'));
+          }
+          resetLocalCall();
           setIncomingCall(null);
           cleanupAudioAndWS();
         }
-      } catch {}
+      } catch {
+        // ignore malformed frames
+      }
     };
   };
 
   const handleDial = () => {
-    if (!selectedLineID || !dialNumber.trim()) return;
+    const target = dialNumber.trim();
+    if (!selectedLineID || !target) return;
+    browserAnsweredAtRef.current = null;
+    setBrowserAnsweredAtMs(null);
+    setBrowserCallMeta({ peer: target, lineId: selectedLineID, direction: 'out' });
+    setMicDenied(false);
     setCallState('dialing');
-    openAudioPipeline((ws) => {
-      ws.send(JSON.stringify({ action: 'dial', line_id: selectedLineID, to: dialNumber.trim() }));
+    setStatusText(t('softphone.dialing'));
+    void openAudioPipeline((ws) => {
+      ws.send(JSON.stringify({ action: 'dial', line_id: selectedLineID, to: target }));
     });
   };
 
   const handleAnswerIncoming = () => {
     if (!incomingCall) return;
-    const cid = incomingCall.call_id;
-    openAudioPipeline((ws) => {
+    const { call_id: cid, caller, line_id: lineId } = incomingCall;
+    browserAnsweredAtRef.current = null;
+    setBrowserAnsweredAtMs(null);
+    setBrowserCallMeta({ peer: caller, lineId, direction: 'in' });
+    setMicDenied(false);
+    void openAudioPipeline((ws) => {
       ws.send(JSON.stringify({ action: 'answer', call_id: cid }));
       setIncomingCall(null);
     });
   };
 
   const handleHangup = () => {
+    const incomingCID = incomingCall?.call_id || '';
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ action: 'hangup', call_id: incomingCall?.call_id || '' }));
+      wsRef.current.send(JSON.stringify({ action: 'hangup', call_id: incomingCID }));
+    } else if (incomingCID) {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const tmpWs = new WebSocket(`${proto}//${window.location.host}/ws/phone`);
+      const fallbackTimer = window.setTimeout(() => tmpWs.close(), 3000);
+      const finishTmp = () => {
+        window.clearTimeout(fallbackTimer);
+        tmpWs.close();
+      };
+      tmpWs.onopen = () => {
+        tmpWs.send(JSON.stringify({ action: 'hangup', call_id: incomingCID }));
+      };
+      tmpWs.onmessage = finishTmp;
+      tmpWs.onerror = finishTmp;
+    }
+    const ansTs = browserAnsweredAtRef.current;
+    if (ansTs !== null) {
+      const duration = formatDuration(Date.now() - ansTs);
+      setStatusText(t('softphone.endedWithDuration', { duration }));
+    } else {
+      setStatusText(t('softphone.hungUp'));
     }
     setIncomingCall(null);
-    setCallState('idle');
-    setStatusText(t('softphone.hungUp'));
+    resetLocalCall();
     cleanupAudioAndWS();
   };
 
@@ -160,23 +252,127 @@ export const Softphone: React.FC = () => {
     }
   };
 
+  const externalOrOtherActiveCalls = activeCalls.filter(
+    (c) => !(c.direction === 'in' && c.state === 'ringing') && (c.via === 'sip' || callState === 'idle'),
+  );
+
+  const getActiveCallDuration = (c: ActiveCall): string | null => {
+    if (c.state !== 'connected') return null;
+    const anchor = c.client_anchor_ms ?? (c.answered_at ? Date.parse(c.answered_at) : NaN);
+    if (Number.isNaN(anchor)) return null;
+    return formatDuration(nowMs - anchor);
+  };
+
+  const getCdrDuration = (c: CallRecord): string | null => {
+    if (!c.answered_at) return null;
+    const ansMs = Date.parse(c.answered_at);
+    if (Number.isNaN(ansMs)) return null;
+    if (c.ended_at) {
+      const endMs = Date.parse(c.ended_at);
+      if (Number.isNaN(endMs) || endMs < ansMs) return null;
+      return formatDuration(endMs - ansMs);
+    }
+    if (c.status === 'answered') {
+      const live = activeCalls.find((a) => a.db_record_id === c.id);
+      if (live?.client_anchor_ms !== undefined) {
+        return formatDuration(nowMs - live.client_anchor_ms);
+      }
+      return formatDuration(nowMs - ansMs);
+    }
+    return null;
+  };
+
+  const stateBadgeStyle = (state: 'idle' | 'dialing' | 'ringing' | 'connected'): string => {
+    switch (state) {
+      case 'ringing':
+        return 'bg-amber-500/15 text-amber-300 border-amber-500/40 animate-pulse';
+      case 'connected':
+        return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40';
+      case 'dialing':
+        return 'bg-sky-500/15 text-sky-300 border-sky-500/40';
+      default:
+        return 'bg-slate-800 text-slate-400 border-slate-700';
+    }
+  };
+
+  const cdrStatusLabel = (status: string): string => {
+    const key = `softphone.cdr.${status}`;
+    const val = t(key);
+    return val === key ? status : val;
+  };
+
+  const cdrStatusStyle = (status: string): string => {
+    if (status === 'answered' || status === 'ended') {
+      return 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30';
+    }
+    if (status === 'ringing') {
+      return 'bg-amber-500/15 text-amber-300 border-amber-500/40';
+    }
+    if (status === 'dialing') {
+      return 'bg-sky-500/15 text-sky-300 border-sky-500/40';
+    }
+    if (status === 'missed' || status === 'rejected' || status === 'busy' || status === 'failed') {
+      return 'bg-rose-500/10 text-rose-300 border-rose-500/30';
+    }
+    return 'bg-slate-800 text-slate-300 border-slate-700';
+  };
+
+  // Determine the single summary pill in the Softphone header.
+  const headerPrimaryExternal = externalOrOtherActiveCalls[0];
+  let headerBadgeText = t('softphone.state.ready');
+  let headerBadgeClass = stateBadgeStyle('idle');
+  if (callState !== 'idle') {
+    headerBadgeText = t(`softphone.state.${callState}`);
+    headerBadgeClass = stateBadgeStyle(callState);
+  } else if (incomingCall) {
+    headerBadgeText = t('softphone.state.ringing');
+    headerBadgeClass = stateBadgeStyle('ringing');
+  } else if (headerPrimaryExternal) {
+    if (headerPrimaryExternal.via === 'sip' && headerPrimaryExternal.direction === 'out') {
+      headerBadgeText = t('softphone.initiatedBySip');
+      headerBadgeClass =
+        headerPrimaryExternal.state === 'ringing'
+          ? stateBadgeStyle('ringing')
+          : 'bg-indigo-500/15 text-indigo-300 border-indigo-500/40';
+    } else if (headerPrimaryExternal.via === 'sip' && headerPrimaryExternal.direction === 'in') {
+      headerBadgeText = t('softphone.answeredBySip');
+      headerBadgeClass = 'bg-indigo-500/15 text-indigo-300 border-indigo-500/40';
+    } else {
+      headerBadgeText = t(`softphone.state.${headerPrimaryExternal.state}`);
+      headerBadgeClass = stateBadgeStyle(headerPrimaryExternal.state);
+    }
+  }
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
       {/* Left Dialer Pad */}
       <div className="lg:col-span-5 rounded-2xl border border-slate-800 bg-slate-900/80 p-6 space-y-5">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <h3 className="text-base font-semibold text-white flex items-center gap-2">
             <PhoneCall className="w-5 h-5 text-emerald-400" />
             {t('softphone.title')}
           </h3>
-          <Volume2 className="w-4 h-4 text-slate-400" />
+          <div className="flex items-center gap-2">
+            <span className={`px-2.5 py-0.5 rounded-full border text-[11px] font-medium ${headerBadgeClass}`}>
+              {headerBadgeText}
+            </span>
+            <Volume2 className="w-4 h-4 text-slate-400" />
+          </div>
         </div>
 
+        {/* Incoming call alert (ringing, no talk timer) */}
         {incomingCall && (
-          <div className="p-4 rounded-xl bg-emerald-500/15 border border-emerald-500/40 space-y-3 animate-pulse">
-            <div className="flex items-center gap-2 text-emerald-300 text-sm font-semibold">
-              <PhoneIncoming className="w-4 h-4" />
-              {t('softphone.incoming', { caller: incomingCall.caller, lineId: incomingCall.line_id })}
+          <div className="p-4 rounded-xl bg-amber-500/15 border border-amber-500/40 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-amber-200 text-sm font-semibold min-w-0">
+                <PhoneIncoming className="w-4 h-4 shrink-0 text-amber-300 animate-pulse" />
+                <span className="truncate">
+                  {t('softphone.incoming', { caller: incomingCall.caller, lineId: incomingCall.line_id })}
+                </span>
+              </div>
+              <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[11px] font-semibold shrink-0 animate-pulse">
+                {t('softphone.state.ringing')}
+              </span>
             </div>
             <div className="flex gap-2">
               <button
@@ -194,6 +390,106 @@ export const Softphone: React.FC = () => {
             </div>
           </div>
         )}
+
+        {/* Local browser active call card */}
+        {callState !== 'idle' && (
+          <div
+            className={`p-3.5 rounded-xl border space-y-1.5 ${
+              callState === 'ringing'
+                ? 'bg-amber-500/10 border-amber-500/35'
+                : callState === 'connected'
+                  ? 'bg-emerald-500/10 border-emerald-500/35'
+                  : 'bg-sky-500/10 border-sky-500/35'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-slate-100 min-w-0">
+                {browserCallMeta?.direction === 'in' ? (
+                  <PhoneIncoming className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                ) : (
+                  <PhoneOutgoing className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                )}
+                <span className="font-mono truncate">
+                  {browserCallMeta?.peer || t('softphone.unknownNumber')}
+                </span>
+                {browserCallMeta?.lineId && (
+                  <span className="text-slate-400 font-normal shrink-0">
+                    {t('softphone.line', { id: browserCallMeta.lineId })}
+                  </span>
+                )}
+              </div>
+              <span className={`px-2 py-0.5 rounded-full border text-[11px] font-medium shrink-0 ${stateBadgeStyle(callState)}`}>
+                {t(`softphone.state.${callState}`)}
+              </span>
+            </div>
+            {callState === 'connected' && browserAnsweredAtMs !== null && (
+              <div className="flex items-center justify-between text-xs pt-0.5">
+                <span className="text-slate-400">{t('softphone.callDuration')}</span>
+                <span className="font-mono text-sm font-semibold text-emerald-300">
+                  {formatDuration(nowMs - browserAnsweredAtMs)}
+                </span>
+              </div>
+            )}
+            {micDenied && <div className="text-[11px] text-amber-300">{t('softphone.micDenied')}</div>}
+          </div>
+        )}
+
+        {/* External SIP or other active calls */}
+        {externalOrOtherActiveCalls.map((c) => {
+          const duration = getActiveCallDuration(c);
+          const isSipInitiated = c.direction === 'out' && c.via === 'sip';
+          const isSipAnswered = c.direction === 'in' && c.via === 'sip';
+          return (
+            <div
+              key={c.call_id}
+              className="p-3.5 rounded-xl border border-indigo-500/35 bg-indigo-500/10 space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5">
+                  {isSipInitiated && (
+                    <span className="px-2 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-400/40 text-indigo-200 text-[11px] font-semibold">
+                      {t('softphone.initiatedBySip')}
+                    </span>
+                  )}
+                  {isSipAnswered && (
+                    <span className="px-2 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-400/40 text-indigo-200 text-[11px] font-semibold">
+                      {t('softphone.answeredBySip')}
+                    </span>
+                  )}
+                  <span className={`px-2 py-0.5 rounded-full border text-[11px] font-medium ${stateBadgeStyle(c.state)}`}>
+                    {t(`softphone.state.${c.state}`)}
+                  </span>
+                </div>
+                {c.sip_user && (
+                  <span className="text-[11px] font-mono text-indigo-200/80">
+                    {t('softphone.sipUser', { user: c.sip_user })}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 text-slate-100 min-w-0">
+                  {c.direction === 'in' ? (
+                    <PhoneIncoming className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  ) : (
+                    <PhoneOutgoing className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
+                  )}
+                  <span className="font-mono text-sm truncate">
+                    {c.peer || t('softphone.unknownNumber')}
+                  </span>
+                  <span className="text-slate-400 shrink-0">
+                    {t('softphone.line', { id: c.line_id })}
+                  </span>
+                </div>
+                {duration !== null && (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="text-slate-400">{t('softphone.callDuration')}</span>
+                    <span className="font-mono text-sm font-semibold text-emerald-300">{duration}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })}
 
         <div className="space-y-2">
           <label className="text-xs text-slate-400">{t('softphone.lineLabel')}</label>
@@ -249,7 +545,9 @@ export const Softphone: React.FC = () => {
           )}
         </div>
 
-        <div className="text-center text-xs text-slate-400">{statusText}</div>
+        <div className="text-center text-xs text-slate-400">
+          {incomingCall && callState === 'idle' ? t('softphone.ringingInStatus') : statusText}
+        </div>
       </div>
 
       {/* Right Call History */}
@@ -259,28 +557,54 @@ export const Softphone: React.FC = () => {
           {calls.length === 0 ? (
             <div className="py-12 text-center text-xs text-slate-500">{t('softphone.noCalls')}</div>
           ) : (
-            calls.map((c) => (
-              <div key={c.id} className="py-3 flex items-center justify-between text-xs">
-                <div className="space-y-0.5">
-                  <div className="font-mono text-sm text-slate-100">
-                    {c.direction === 'in' ? `↙ ${t('softphone.incomingShort')}` : `↗ ${t('softphone.outgoingShort')}`}{' '}
-                    {c.peer || t('softphone.unknownNumber')}
+            calls.map((c) => {
+              const duration = getCdrDuration(c);
+              const showSipInitiated = c.direction === 'out' && c.via === 'sip';
+              const showSipAnswered =
+                c.direction === 'in' &&
+                c.via === 'sip' &&
+                (c.status === 'answered' || c.status === 'ended' || !!c.answered_at);
+              return (
+                <div key={c.id} className="py-3 flex items-center justify-between gap-3 text-xs">
+                  <div className="space-y-1 min-w-0">
+                    <div className="font-mono text-sm text-slate-100 flex items-center gap-2 flex-wrap">
+                      <span>
+                        {c.direction === 'in'
+                          ? `↙ ${t('softphone.incomingShort')}`
+                          : `↗ ${t('softphone.outgoingShort')}`}{' '}
+                        {c.peer || t('softphone.unknownNumber')}
+                      </span>
+                      {showSipInitiated && (
+                        <span className="px-2 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/35 text-indigo-300 font-sans text-[11px] font-medium">
+                          {t('softphone.initiatedBySip')}
+                        </span>
+                      )}
+                      {showSipAnswered && (
+                        <span className="px-2 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/35 text-indigo-300 font-sans text-[11px] font-medium">
+                          {t('softphone.answeredBySip')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-slate-500 flex items-center gap-2 flex-wrap">
+                      <span>
+                        {t('softphone.line', { id: c.line_id })} ·{' '}
+                        {new Date(c.started_at).toLocaleString()}
+                      </span>
+                      {duration !== null && (
+                        <span className="text-emerald-300/90 font-mono">
+                          · {t('softphone.callDuration')} {duration}
+                        </span>
+                      )}
+                    </div>
                   </div>
-                  <div className="text-slate-500">
-                    {t('softphone.line', { id: c.line_id })} · {new Date(c.started_at).toLocaleString()}
-                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-full border font-medium shrink-0 ${cdrStatusStyle(c.status)}`}
+                  >
+                    {cdrStatusLabel(c.status)}
+                  </span>
                 </div>
-                <span
-                  className={`px-2.5 py-1 rounded-full border font-medium ${
-                    c.status === 'answered' || c.status === 'ended'
-                      ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-                      : 'bg-slate-800 text-slate-300 border-slate-700'
-                  }`}
-                >
-                  {c.status}
-                </span>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>

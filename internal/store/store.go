@@ -56,16 +56,18 @@ type SMSFragment struct {
 }
 
 type CallRecord struct {
-	ID        int64      `json:"id"`
-	LineID    string     `json:"line_id"`
-	IMSI      string     `json:"imsi"`
-	Direction string     `json:"direction"` // "in" | "out"
-	Peer      string     `json:"peer"`
-	SIPCallID string     `json:"sip_call_id,omitempty"`
-	Status    string     `json:"status"` // "ringing" | "dialing" | "answered" | "missed" | "rejected" | "busy" | "failed" | "ended"
-	Reason    string     `json:"reason,omitempty"`
-	StartedAt time.Time  `json:"started_at"`
-	EndedAt   *time.Time `json:"ended_at,omitempty"`
+	ID         int64      `json:"id"`
+	LineID     string     `json:"line_id"`
+	IMSI       string     `json:"imsi"`
+	Direction  string     `json:"direction"` // "in" | "out"
+	Peer       string     `json:"peer"`
+	SIPCallID  string     `json:"sip_call_id,omitempty"`
+	Via        string     `json:"via,omitempty"` // "browser" | "sip" | ""
+	Status     string     `json:"status"`        // "ringing" | "dialing" | "answered" | "missed" | "rejected" | "busy" | "cancelled" | "failed" | "ended"
+	Reason     string     `json:"reason,omitempty"`
+	StartedAt  time.Time  `json:"started_at"`
+	AnsweredAt *time.Time `json:"answered_at,omitempty"`
+	EndedAt    *time.Time `json:"ended_at,omitempty"`
 }
 
 // Open opens or creates the SQLite database at dbPath with WAL journaling enabled.
@@ -146,9 +148,11 @@ CREATE TABLE IF NOT EXISTS calls (
 	direction TEXT NOT NULL,
 	peer TEXT NOT NULL,
 	sip_call_id TEXT NOT NULL DEFAULT '',
+	via TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL,
 	reason TEXT NOT NULL DEFAULT '',
 	started_at INTEGER NOT NULL,
+	answered_at INTEGER,
 	ended_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_calls_line_ts ON calls(line_id, started_at DESC);
@@ -167,6 +171,50 @@ CREATE TABLE IF NOT EXISTS eap_reauth_cache (
 	_, err := s.db.Exec(schema)
 	if err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)
+	}
+	return s.ensureCallsColumns()
+}
+
+func (s *Store) ensureCallsColumns() error {
+	rows, err := s.db.Query(`PRAGMA table_info(calls)`)
+	if err != nil {
+		return fmt.Errorf("inspect calls schema: %w", err)
+	}
+	defer rows.Close()
+
+	hasVia := false
+	hasAnsweredAt := false
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
+			return fmt.Errorf("scan calls schema: %w", err)
+		}
+		switch name {
+		case "via":
+			hasVia = true
+		case "answered_at":
+			hasAnsweredAt = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate calls schema: %w", err)
+	}
+	if !hasVia {
+		if _, err := s.db.Exec(`ALTER TABLE calls ADD COLUMN via TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add calls.via column: %w", err)
+		}
+	}
+	if !hasAnsweredAt {
+		if _, err := s.db.Exec(`ALTER TABLE calls ADD COLUMN answered_at INTEGER`); err != nil {
+			return fmt.Errorf("add calls.answered_at column: %w", err)
+		}
 	}
 	return nil
 }
@@ -417,7 +465,7 @@ func (s *Store) ListCalls(ctx context.Context, lineID string, limit int) ([]Call
 		limit = 100
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, line_id, imsi, direction, peer, sip_call_id, status, reason, started_at, ended_at
+		SELECT id, line_id, imsi, direction, peer, sip_call_id, via, status, reason, started_at, answered_at, ended_at
 		FROM calls
 		WHERE (? = '' OR line_id = ?)
 		ORDER BY started_at DESC, id DESC LIMIT ?`,
@@ -432,11 +480,16 @@ func (s *Store) ListCalls(ctx context.Context, lineID string, limit int) ([]Call
 	for rows.Next() {
 		var c CallRecord
 		var sTs int64
+		var aTs sql.NullInt64
 		var eTs sql.NullInt64
-		if err := rows.Scan(&c.ID, &c.LineID, &c.IMSI, &c.Direction, &c.Peer, &c.SIPCallID, &c.Status, &c.Reason, &sTs, &eTs); err != nil {
+		if err := rows.Scan(&c.ID, &c.LineID, &c.IMSI, &c.Direction, &c.Peer, &c.SIPCallID, &c.Via, &c.Status, &c.Reason, &sTs, &aTs, &eTs); err != nil {
 			return nil, err
 		}
 		c.StartedAt = time.UnixMilli(sTs).UTC()
+		if aTs.Valid {
+			t := time.UnixMilli(aTs.Int64).UTC()
+			c.AnsweredAt = &t
+		}
 		if eTs.Valid {
 			t := time.UnixMilli(eTs.Int64).UTC()
 			c.EndedAt = &t
@@ -446,21 +499,85 @@ func (s *Store) ListCalls(ctx context.Context, lineID string, limit int) ([]Call
 	return out, rows.Err()
 }
 
+// GetCall fetches a single call record by its database ID.
+func (s *Store) GetCall(ctx context.Context, id int64) (CallRecord, error) {
+	var c CallRecord
+	var sTs int64
+	var aTs sql.NullInt64
+	var eTs sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, line_id, imsi, direction, peer, sip_call_id, via, status, reason, started_at, answered_at, ended_at
+		FROM calls WHERE id = ?`, id,
+	).Scan(&c.ID, &c.LineID, &c.IMSI, &c.Direction, &c.Peer, &c.SIPCallID, &c.Via, &c.Status, &c.Reason, &sTs, &aTs, &eTs)
+	if err != nil {
+		return CallRecord{}, err
+	}
+	c.StartedAt = time.UnixMilli(sTs).UTC()
+	if aTs.Valid {
+		t := time.UnixMilli(aTs.Int64).UTC()
+		c.AnsweredAt = &t
+	}
+	if eTs.Valid {
+		t := time.UnixMilli(eTs.Int64).UTC()
+		c.EndedAt = &t
+	}
+	return c, nil
+}
+
 // AddCall inserts a new call log entry.
 func (s *Store) AddCall(ctx context.Context, c CallRecord) (CallRecord, error) {
 	if c.StartedAt.IsZero() {
 		c.StartedAt = time.Now().UTC()
 	}
+	var answeredAt any
+	if c.AnsweredAt != nil {
+		answeredAt = c.AnsweredAt.UTC().UnixMilli()
+	}
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO calls (line_id, imsi, direction, peer, sip_call_id, status, reason, started_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		c.LineID, c.IMSI, c.Direction, c.Peer, c.SIPCallID, c.Status, c.Reason, c.StartedAt.UnixMilli(),
+		INSERT INTO calls (line_id, imsi, direction, peer, sip_call_id, via, status, reason, started_at, answered_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.LineID, c.IMSI, c.Direction, c.Peer, c.SIPCallID, c.Via, c.Status, c.Reason, c.StartedAt.UnixMilli(), answeredAt,
 	)
 	if err != nil {
 		return CallRecord{}, err
 	}
 	c.ID, _ = res.LastInsertId()
 	return c, nil
+}
+
+// MarkCallRinging transitions a dialing call record to ringing status.
+func (s *Store) MarkCallRinging(ctx context.Context, id int64) (CallRecord, bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE calls SET status = 'ringing' WHERE id = ? AND status = 'dialing'`,
+		id,
+	)
+	if err != nil {
+		return CallRecord{}, false, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return CallRecord{}, false, nil
+	}
+	rec, err := s.GetCall(ctx, id)
+	if err != nil {
+		return CallRecord{}, false, err
+	}
+	return rec, true, nil
+}
+
+// MarkCallAnswered marks a call as answered at answeredAt without setting ended_at.
+func (s *Store) MarkCallAnswered(ctx context.Context, id int64, via string, answeredAt time.Time) (CallRecord, error) {
+	if answeredAt.IsZero() {
+		answeredAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE calls SET status = 'answered', answered_at = ?, via = CASE WHEN ? != '' THEN ? ELSE via END WHERE id = ?`,
+		answeredAt.UTC().UnixMilli(), via, via, id,
+	)
+	if err != nil {
+		return CallRecord{}, err
+	}
+	return s.GetCall(ctx, id)
 }
 
 // FinalizeCall updates a call's final disposition.
@@ -471,4 +588,12 @@ func (s *Store) FinalizeCall(ctx context.Context, id int64, status, reason strin
 		status, reason, now, id,
 	)
 	return err
+}
+
+// FinalizeCallAndGet updates a call's final disposition and returns the updated record.
+func (s *Store) FinalizeCallAndGet(ctx context.Context, id int64, status, reason string) (CallRecord, error) {
+	if err := s.FinalizeCall(ctx, id, status, reason); err != nil {
+		return CallRecord{}, err
+	}
+	return s.GetCall(ctx, id)
 }

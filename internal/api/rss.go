@@ -490,7 +490,10 @@ func buildRSSCallItem(c store.CallRecord, l config.LineConfig, hasLine bool, bas
 	if reason != "" {
 		fmt.Fprintf(&desc, "<br/><b>%s:</b> %s", labelText(zh, "原因", "Reason"), html.EscapeString(reason))
 	}
-	if c.EndedAt != nil && c.EndedAt.After(c.StartedAt) {
+	if c.AnsweredAt != nil && c.EndedAt != nil && !c.EndedAt.Before(*c.AnsweredAt) {
+		dur := c.EndedAt.Sub(*c.AnsweredAt).Truncate(time.Second)
+		fmt.Fprintf(&desc, "<br/><b>%s:</b> %s", labelText(zh, "时长", "Duration"), html.EscapeString(dur.String()))
+	} else if c.AnsweredAt == nil && (c.Status == "answered" || c.Status == "ended") && c.EndedAt != nil && c.EndedAt.After(c.StartedAt) {
 		dur := c.EndedAt.Sub(c.StartedAt).Truncate(time.Second)
 		fmt.Fprintf(&desc, "<br/><b>%s:</b> %s", labelText(zh, "时长", "Duration"), html.EscapeString(dur.String()))
 	}

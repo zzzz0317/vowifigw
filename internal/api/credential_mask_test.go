@@ -55,8 +55,11 @@ func TestLineAPIMasksAndPreservesCredentialPasswords(t *testing.T) {
 		t.Fatalf("create line status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	raw := rec.Body.String()
-	if strings.Contains(raw, sipPassword) || strings.Contains(raw, webrtcPassword) {
-		t.Fatalf("line response leaked a password: %s", raw)
+	if !strings.Contains(raw, `"password":"`+sipPassword+`"`) {
+		t.Fatalf("line response lacks SIP password: %s", raw)
+	}
+	if strings.Contains(raw, webrtcPassword) {
+		t.Fatalf("line response leaked WebRTC password: %s", raw)
 	}
 	if !strings.Contains(raw, `"has_password":true`) {
 		t.Fatalf("line response lacks has_password flags: %s", raw)
@@ -67,8 +70,11 @@ func TestLineAPIMasksAndPreservesCredentialPasswords(t *testing.T) {
 		t.Fatalf("list lines status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	raw = rec.Body.String()
-	if strings.Contains(raw, sipPassword) || strings.Contains(raw, webrtcPassword) {
-		t.Fatalf("GET /api/lines leaked a password: %s", raw)
+	if !strings.Contains(raw, `"password":"`+sipPassword+`"`) {
+		t.Fatalf("GET /api/lines lacks SIP password: %s", raw)
+	}
+	if strings.Contains(raw, webrtcPassword) {
+		t.Fatalf("GET /api/lines leaked WebRTC password: %s", raw)
 	}
 	if !strings.Contains(raw, `"has_password":true`) {
 		t.Fatalf("GET /api/lines lacks has_password flags: %s", raw)

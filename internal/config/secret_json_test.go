@@ -38,7 +38,7 @@ func TestSensitiveConfigFieldsAreMaskedInJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{"sip-secret-2026", "webrtc-secret-2026", "telegram-token-2026", "telegram-proxy-secret-2026"} {
+	for _, secret := range []string{"webrtc-secret-2026", "telegram-token-2026", "telegram-proxy-secret-2026"} {
 		if strings.Contains(string(raw), secret) {
 			t.Fatalf("JSON leaked %q: %s", secret, raw)
 		}
@@ -57,8 +57,8 @@ func TestSensitiveConfigFieldsAreMaskedInJSON(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if _, exists := decoded.Line.SIPAccounts[0]["password"]; exists {
-		t.Fatal("SIP account response includes password field")
+	if decoded.Line.SIPAccounts[0]["password"] != "sip-secret-2026" {
+		t.Fatalf("SIP account response password = %#v, want sip-secret-2026", decoded.Line.SIPAccounts[0]["password"])
 	}
 	if decoded.Line.SIPAccounts[0]["has_password"] != true {
 		t.Fatal("SIP account response lacks has_password=true")

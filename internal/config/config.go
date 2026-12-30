@@ -275,13 +275,16 @@ type WebRTCLineSetup struct {
 	HasPassword bool   `yaml:"-" json:"has_password"`
 }
 
-// MarshalJSON keeps the local SIP account password write-only.
+// MarshalJSON exposes the SIP account password to the authenticated WebUI while
+// keeping has_password populated accurately.
 func (a SIPAccount) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Username    string `json:"username"`
+		Password    string `json:"password"`
 		HasPassword bool   `json:"has_password"`
 	}{
 		Username:    a.Username,
+		Password:    a.Password,
 		HasPassword: a.HasPassword || a.Password != "",
 	})
 }

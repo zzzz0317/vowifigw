@@ -13,7 +13,7 @@ This document covers the two external HTTP integration interfaces exposed by VoW
 
 ### 1.1 Prerequisites
 
-1. Open the WebUI **Settings → Enable HTTP SMS Send API** (located below Webhook and above RSS), enable it, enter or generate an **API Token**, and click **Save global settings**.
+1. Open the WebUI **Settings → SMS API**, enable **Enable HTTP SMS Send API**, enter or generate an **API Token**, and click **Save global settings**.
    Alternatively, configure it directly in `config.yaml`:
 
    ```yaml

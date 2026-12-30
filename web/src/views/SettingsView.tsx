@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Check, CheckCircle2, Copy, Globe, KeyRound, Loader2, RefreshCw, Rss, Save, Send, Settings as SettingsIcon, XCircle } from 'lucide-react';
+import { Bell, Bot, Check, CheckCircle2, Copy, Globe, KeyRound, Loader2, RefreshCw, Rss, Save, Send, Settings as SettingsIcon, Webhook, XCircle } from 'lucide-react';
 import { apiFetch, useGatewayStore } from '../store/useGatewayStore';
 import type { ProxyTestResult, SOCKS5Config } from '../types';
 import { DEFAULT_SIP_USER_AGENT, DEVICE_PROFILE_PRESETS } from '../utils/deviceProfile';
@@ -246,6 +246,65 @@ export const SettingsView: React.FC = () => {
   const tgProxy: SOCKS5Config = {
     ...DEFAULT_SOCKS5,
     ...(settings.notifications?.telegram?.proxy || {}),
+  };
+
+  const webhookCfg = settings.notifications.webhook || { enabled: false, url: '', secret: '' };
+  const webhookUnsaved =
+    !!webhookCfg.enabled !== savedWebhook.enabled ||
+    String(webhookCfg.url || '').trim() !== savedWebhook.url ||
+    String(webhookCfg.secret || '').trim() !== savedWebhook.secret;
+
+  const smsAPICfg = settings.notifications.sms_api || {
+    enabled: false,
+    token: '',
+  };
+  const trimmedSMSAPITokenValue = String(smsAPICfg.token || '').trim();
+  const smsAPIUnsaved =
+    !!smsAPICfg.enabled !== savedSMSAPI.enabled || trimmedSMSAPITokenValue !== savedSMSAPI.token;
+
+  const updateSMSAPI = (patch: Record<string, any>) => {
+    setSettings({
+      ...settings,
+      notifications: {
+        ...settings.notifications,
+        sms_api: { ...smsAPICfg, ...patch },
+      },
+    });
+  };
+
+  const rssCfg = settings.notifications.rss || {
+    enabled: false,
+    token: '',
+    sms: true,
+    calls: true,
+    status: true,
+  };
+  const trimmedRSSTokenValue = String(rssCfg.token || '').trim();
+  const rssURL = trimmedRSSTokenValue
+    ? `${window.location.origin}/api/rss?token=${encodeURIComponent(trimmedRSSTokenValue)}`
+    : '';
+  const rssDisplayURL = trimmedRSSTokenValue
+    ? `${window.location.origin}/api/rss?token=${rssTokenFocused ? encodeURIComponent(trimmedRSSTokenValue) : MASKED_SECRET}`
+    : '';
+  const rssUnsaved =
+    !!rssCfg.enabled !== savedRSS.enabled || trimmedRSSTokenValue !== savedRSS.token;
+
+  const updateRSS = (patch: Record<string, any>) => {
+    setSettings({
+      ...settings,
+      notifications: {
+        ...settings.notifications,
+        rss: { ...rssCfg, ...patch },
+      },
+    });
+  };
+
+  const handleCopyRSSLink = async () => {
+    if (!rssURL) return;
+    if (await copyTextToClipboard(rssURL)) {
+      setRssCopied(true);
+      window.setTimeout(() => setRssCopied(false), 2000);
+    }
   };
 
   const updateSocks5 = (patch: Partial<SOCKS5Config>) => {
@@ -730,353 +789,122 @@ export const SettingsView: React.FC = () => {
       </div>
 
       <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-6 space-y-4">
-        <h3 className="text-sm font-semibold text-white">{t('settings.notifyTitle')}</h3>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-          <div className="space-y-2">
-            <label className="flex items-center gap-2 text-slate-200 font-medium">
+        <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+          <Bell className="w-4 h-4 text-indigo-400" />
+          {t('settings.notifyTitle')}
+        </h3>
+
+        <div className="space-y-4 text-xs">
+          {/* Telegram */}
+          <section className="rounded-xl border border-slate-800 bg-slate-950/40 p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-2.5 border-b border-slate-800/80">
+              <h4 className="text-xs font-semibold text-white flex items-center gap-2">
+                <Bot className="w-4 h-4 text-sky-400" />
+                {t('settings.telegramSectionTitle')}
+              </h4>
+              <label className="inline-flex items-center gap-2 text-xs text-slate-200 font-medium shrink-0">
+                <input
+                  type="checkbox"
+                  checked={!!settings.notifications.telegram.enabled}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      notifications: {
+                        ...settings.notifications,
+                        telegram: { ...settings.notifications.telegram, enabled: e.target.checked },
+                      },
+                    })
+                  }
+                />
+                {t('settings.enableTelegram')}
+              </label>
+            </div>
+
+            <div>
+              <label className="text-slate-400 block mb-1" htmlFor="telegram-api-url-input">
+                {t('settings.telegramApiUrl')}
+              </label>
               <input
-                type="checkbox"
-                checked={!!settings.notifications.webhook.enabled}
+                id="telegram-api-url-input"
+                value={settings.notifications.telegram.api_url || ''}
                 onChange={(e) =>
                   setSettings({
                     ...settings,
                     notifications: {
                       ...settings.notifications,
-                      webhook: { ...settings.notifications.webhook, enabled: e.target.checked },
+                      telegram: { ...settings.notifications.telegram, api_url: e.target.value },
                     },
                   })
                 }
+                placeholder="https://api.telegram.org"
+                className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
               />
-              {t('settings.enableWebhook')}
-            </label>
-            <input
-              value={settings.notifications.webhook.url || ''}
-              onChange={(e) =>
-                setSettings({
-                  ...settings,
-                  notifications: {
-                    ...settings.notifications,
-                    webhook: { ...settings.notifications.webhook, url: e.target.value },
-                  },
-                })
-              }
-              placeholder="https://example.com/webhook"
-              className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
-            />
-            <SecretTokenInput
-              id="webhook-secret-input"
-              label={t('settings.webhookSecret')}
-              value={settings.notifications.webhook.secret || ''}
-              placeholder={t('settings.webhookSecret')}
-              generateLabel={t('settings.tokenGenerate')}
-              copyLabel={t('settings.tokenCopy')}
-              copiedLabel={t('settings.tokenCopied')}
-              onChange={(nextVal) =>
-                setSettings({
-                  ...settings,
-                  notifications: {
-                    ...settings.notifications,
-                    webhook: { ...settings.notifications.webhook, secret: nextVal },
-                  },
-                })
-              }
-            />
-            {(!!settings.notifications.webhook.enabled !== savedWebhook.enabled ||
-              String(settings.notifications.webhook.url || '').trim() !== savedWebhook.url ||
-              String(settings.notifications.webhook.secret || '').trim() !== savedWebhook.secret) && (
-              <p className="text-[11px] text-amber-300">{t('settings.webhookUnsavedHint')}</p>
-            )}
+              <p className="text-[11px] text-slate-400 mt-1">
+                {t('settings.telegramApiDesc')}
+              </p>
+            </div>
 
-            {(() => {
-              const smsAPICfg = settings.notifications.sms_api || {
-                enabled: false,
-                token: '',
-              };
-              const trimmedToken = String(smsAPICfg.token || '').trim();
-              const smsAPIUnsaved =
-                !!smsAPICfg.enabled !== savedSMSAPI.enabled || trimmedToken !== savedSMSAPI.token;
-
-              const updateSMSAPI = (patch: Record<string, any>) => {
-                setSettings({
-                  ...settings,
-                  notifications: {
-                    ...settings.notifications,
-                    sms_api: { ...smsAPICfg, ...patch },
-                  },
-                });
-              };
-
-              return (
-                <div className="pt-4 mt-4 border-t border-slate-800 space-y-3">
-                  <label className="flex items-center gap-2 text-slate-200 font-medium">
-                    <input
-                      type="checkbox"
-                      checked={!!smsAPICfg.enabled}
-                      onChange={(e) => {
-                        const enabled = e.target.checked;
-                        const patch: Record<string, any> = { enabled };
-                        if (enabled && !String(smsAPICfg.token || '').trim()) {
-                          try {
-                            patch.token = generateRandomRSSToken();
-                          } catch {
-                            // Leave blank if browser crypto API is unavailable
-                          }
-                        }
-                        if (smsAPIErr) setSmsAPIErr('');
-                        updateSMSAPI(patch);
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-slate-400">{t('settings.botToken')}</label>
+                  {settings.notifications.telegram.has_token && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setClearBotToken(!clearBotToken);
+                        if (!clearBotToken) setBotToken('');
                       }}
-                    />
-                    <Send className="w-3.5 h-3.5 text-sky-400" />
-                    {t('settings.enableSMSAPI')}
-                  </label>
-
-                  <SecretTokenInput
-                    id="sms-api-token-input"
-                    label={t('settings.smsAPIToken')}
-                    value={smsAPICfg.token || ''}
-                    placeholder={t('settings.smsAPITokenPlaceholder')}
-                    generateLabel={t('settings.tokenGenerate')}
-                    copyLabel={t('settings.tokenCopy')}
-                    copiedLabel={t('settings.tokenCopied')}
-                    error={smsAPIErr}
-                    onChange={(nextVal) => {
-                      updateSMSAPI({ token: nextVal });
-                      if (smsAPIErr) setSmsAPIErr('');
-                    }}
-                  />
-
-                  <p className="text-[11px] text-slate-500 font-mono break-all">
-                    {t('settings.smsAPIHint', { origin: window.location.origin })}
-                  </p>
-                  {smsAPIUnsaved && (
-                    <p className="text-[11px] text-amber-300">{t('settings.smsAPIUnsavedHint')}</p>
+                      className={`text-[11px] transition ${
+                        clearBotToken ? 'text-amber-300' : 'text-slate-400 hover:text-rose-300'
+                      }`}
+                    >
+                      {clearBotToken ? t('settings.cancelClearToken') : t('settings.clearToken')}
+                    </button>
                   )}
                 </div>
-              );
-            })()}
-
-            {(() => {
-              const rssCfg = settings.notifications.rss || {
-                enabled: false,
-                token: '',
-                sms: true,
-                calls: true,
-                status: true,
-              };
-              const trimmedToken = String(rssCfg.token || '').trim();
-              const rssURL = trimmedToken
-                ? `${window.location.origin}/api/rss?token=${encodeURIComponent(trimmedToken)}`
-                : '';
-              const rssDisplayURL = trimmedToken
-                ? `${window.location.origin}/api/rss?token=${rssTokenFocused ? encodeURIComponent(trimmedToken) : MASKED_SECRET}`
-                : '';
-              const rssUnsaved =
-                !!rssCfg.enabled !== savedRSS.enabled || trimmedToken !== savedRSS.token;
-
-              const updateRSS = (patch: Record<string, any>) => {
-                setSettings({
-                  ...settings,
-                  notifications: {
-                    ...settings.notifications,
-                    rss: { ...rssCfg, ...patch },
-                  },
-                });
-              };
-
-              const handleCopyRSSLink = async () => {
-                if (!rssURL) return;
-                if (await copyTextToClipboard(rssURL)) {
-                  setRssCopied(true);
-                  window.setTimeout(() => setRssCopied(false), 2000);
-                }
-              };
-
-              return (
-                <div className="pt-4 mt-4 border-t border-slate-800 space-y-3">
-                  <label className="flex items-center gap-2 text-slate-200 font-medium">
-                    <input
-                      type="checkbox"
-                      checked={!!rssCfg.enabled}
-                      onChange={(e) => {
-                        const enabled = e.target.checked;
-                        const patch: Record<string, any> = { enabled };
-                        if (enabled && !String(rssCfg.token || '').trim()) {
-                          try {
-                            patch.token = generateRandomRSSToken();
-                          } catch {
-                            // Leave blank if browser crypto API is unavailable
-                          }
-                        }
-                        if (rssErr) setRssErr('');
-                        updateRSS(patch);
-                      }}
-                    />
-                    <Rss className="w-3.5 h-3.5 text-amber-400" />
-                    {t('settings.enableRSS')}
-                  </label>
-
-                  <SecretTokenInput
-                    id="rss-token-input"
-                    label={t('settings.rssToken')}
-                    value={rssCfg.token || ''}
-                    placeholder={t('settings.rssTokenPlaceholder')}
-                    generateLabel={t('settings.tokenGenerate')}
-                    copyLabel={t('settings.tokenCopy')}
-                    copiedLabel={t('settings.tokenCopied')}
-                    error={rssErr}
-                    onFocusChange={setRssTokenFocused}
-                    onChange={(nextVal) => {
-                      updateRSS({ token: nextVal });
-                      if (rssErr) setRssErr('');
-                    }}
-                  />
-
-                  <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-3 space-y-2">
-                    <div className="text-slate-400">{t('settings.rssItemsLabel')}</div>
-                    <div className="flex flex-wrap gap-x-4 gap-y-2">
-                      <label className="flex items-center gap-1.5 text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={!!rssCfg.sms}
-                          onChange={(e) => updateRSS({ sms: e.target.checked })}
-                        />
-                        {t('settings.rssSMS')}
-                      </label>
-                      <label className="flex items-center gap-1.5 text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={!!rssCfg.calls}
-                          onChange={(e) => updateRSS({ calls: e.target.checked })}
-                        />
-                        {t('settings.rssCalls')}
-                      </label>
-                      <label className="flex items-center gap-1.5 text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={!!rssCfg.status}
-                          onChange={(e) => updateRSS({ status: e.target.checked })}
-                        />
-                        {t('settings.rssStatus')}
-                      </label>
-                    </div>
-                    <p className="text-[11px] text-slate-500">{t('settings.rssStatusHint')}</p>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <div className="flex items-center gap-2">
-                      <input
-                        readOnly
-                        value={rssDisplayURL}
-                        placeholder={`${window.location.origin}/api/rss?token=...`}
-                        className="flex-1 min-w-0 rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-[11px] text-slate-300"
-                      />
-                      <button
-                        type="button"
-                        disabled={!rssURL}
-                        onClick={handleCopyRSSLink}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 transition disabled:opacity-40 disabled:pointer-events-none shrink-0"
-                      >
-                        {rssCopied ? (
-                          <Check className="w-3.5 h-3.5 text-emerald-400" />
-                        ) : (
-                          <Copy className="w-3.5 h-3.5" />
-                        )}
-                        {rssCopied ? t('settings.rssCopied') : t('settings.rssCopyLink')}
-                      </button>
-                    </div>
-                    {rssUnsaved && (
-                      <p className="text-[11px] text-amber-300">{t('settings.rssUnsavedHint')}</p>
-                    )}
-                  </div>
-                </div>
-              );
-            })()}
-          </div>
-
-          <div className="space-y-2">
-            <label className="flex items-center gap-2 text-slate-200 font-medium">
-              <input
-                type="checkbox"
-                checked={!!settings.notifications.telegram.enabled}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    notifications: {
-                      ...settings.notifications,
-                      telegram: { ...settings.notifications.telegram, enabled: e.target.checked },
-                    },
-                  })
-                }
-              />
-              {t('settings.enableTelegram')}
-            </label>
-            <input
-              value={settings.notifications.telegram.api_url || ''}
-              onChange={(e) =>
-                setSettings({
-                  ...settings,
-                  notifications: {
-                    ...settings.notifications,
-                    telegram: { ...settings.notifications.telegram, api_url: e.target.value },
-                  },
-                })
-              }
-              placeholder="https://api.telegram.org"
-              className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
-            />
-            <p className="text-[11px] text-slate-400">
-              {t('settings.telegramApiDesc')}
-            </p>
-            <div className="flex items-center justify-between mb-1">
-              <label className="text-slate-400">{t('settings.botToken')}</label>
-              {settings.notifications.telegram.has_token && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setClearBotToken(!clearBotToken);
-                    if (!clearBotToken) setBotToken('');
+                <input
+                  type="password"
+                  value={botToken}
+                  onChange={(e) => {
+                    setBotToken(e.target.value);
+                    if (clearBotToken) setClearBotToken(false);
                   }}
-                  className={`text-[11px] transition ${
-                    clearBotToken ? 'text-amber-300' : 'text-slate-400 hover:text-rose-300'
-                  }`}
-                >
-                  {clearBotToken ? t('settings.cancelClearToken') : t('settings.clearToken')}
-                </button>
-              )}
+                  disabled={clearBotToken}
+                  autoComplete="new-password"
+                  placeholder={
+                    clearBotToken
+                      ? t('settings.tokenClearOnSave')
+                      : settings.notifications.telegram.has_token
+                        ? t('settings.savedKeep')
+                        : t('settings.botToken')
+                  }
+                  className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100 disabled:opacity-50"
+                />
+              </div>
+              <div>
+                <label className="text-slate-400 block mb-1" htmlFor="telegram-chat-id-input">
+                  {t('settings.telegramChatId')}
+                </label>
+                <input
+                  id="telegram-chat-id-input"
+                  value={settings.notifications.telegram.chat_id || ''}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      notifications: {
+                        ...settings.notifications,
+                        telegram: { ...settings.notifications.telegram, chat_id: e.target.value },
+                      },
+                    })
+                  }
+                  placeholder="Chat ID"
+                  className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
+                />
+              </div>
             </div>
-            <input
-              type="password"
-              value={botToken}
-              onChange={(e) => {
-                setBotToken(e.target.value);
-                if (clearBotToken) setClearBotToken(false);
-              }}
-              disabled={clearBotToken}
-              autoComplete="new-password"
-              placeholder={
-                clearBotToken
-                  ? t('settings.tokenClearOnSave')
-                  : settings.notifications.telegram.has_token
-                    ? t('settings.savedKeep')
-                    : t('settings.botToken')
-              }
-              className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100 disabled:opacity-50"
-            />
-            <input
-              value={settings.notifications.telegram.chat_id || ''}
-              onChange={(e) =>
-                setSettings({
-                  ...settings,
-                  notifications: {
-                    ...settings.notifications,
-                    telegram: { ...settings.notifications.telegram, chat_id: e.target.value },
-                  },
-                })
-              }
-              placeholder="Chat ID"
-              className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
-            />
-            <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-3 space-y-2">
+
+            <div className="rounded-lg border border-slate-800/80 bg-slate-900/50 p-3 space-y-2">
               <label className="flex items-center gap-2 text-slate-200 font-medium">
                 <input
                   type="checkbox"
@@ -1124,7 +952,8 @@ export const SettingsView: React.FC = () => {
                 )}
               </div>
             </div>
-            <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-3 space-y-2">
+
+            <div className="rounded-lg border border-slate-800/80 bg-slate-900/50 p-3 space-y-2">
               <label className="flex items-center gap-2 text-slate-200 font-medium">
                 <input
                   type="checkbox"
@@ -1195,7 +1024,235 @@ export const SettingsView: React.FC = () => {
                 </div>
               </div>
             </div>
-          </div>
+          </section>
+
+          {/* Webhook push */}
+          <section className="rounded-xl border border-slate-800 bg-slate-950/40 p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-2.5 border-b border-slate-800/80">
+              <h4 className="text-xs font-semibold text-white flex items-center gap-2">
+                <Webhook className="w-4 h-4 text-indigo-400" />
+                {t('settings.webhookSectionTitle')}
+              </h4>
+              <label className="inline-flex items-center gap-2 text-xs text-slate-200 font-medium shrink-0">
+                <input
+                  type="checkbox"
+                  checked={!!webhookCfg.enabled}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      notifications: {
+                        ...settings.notifications,
+                        webhook: { ...webhookCfg, enabled: e.target.checked },
+                      },
+                    })
+                  }
+                />
+                {t('settings.enableWebhook')}
+              </label>
+            </div>
+
+            <div>
+              <label className="text-slate-400 block mb-1" htmlFor="webhook-url-input">
+                {t('settings.webhookUrl')}
+              </label>
+              <input
+                id="webhook-url-input"
+                value={webhookCfg.url || ''}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    notifications: {
+                      ...settings.notifications,
+                      webhook: { ...webhookCfg, url: e.target.value },
+                    },
+                  })
+                }
+                placeholder="https://example.com/webhook"
+                className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
+              />
+            </div>
+
+            <SecretTokenInput
+              id="webhook-secret-input"
+              label={t('settings.webhookSecret')}
+              value={webhookCfg.secret || ''}
+              placeholder={t('settings.webhookSecret')}
+              generateLabel={t('settings.tokenGenerate')}
+              copyLabel={t('settings.tokenCopy')}
+              copiedLabel={t('settings.tokenCopied')}
+              onChange={(nextVal) =>
+                setSettings({
+                  ...settings,
+                  notifications: {
+                    ...settings.notifications,
+                    webhook: { ...webhookCfg, secret: nextVal },
+                  },
+                })
+              }
+            />
+
+            {webhookUnsaved && (
+              <p className="text-[11px] text-amber-300">{t('settings.webhookUnsavedHint')}</p>
+            )}
+          </section>
+
+          {/* RSS subscription */}
+          <section className="rounded-xl border border-slate-800 bg-slate-950/40 p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-2.5 border-b border-slate-800/80">
+              <h4 className="text-xs font-semibold text-white flex items-center gap-2">
+                <Rss className="w-4 h-4 text-amber-400" />
+                {t('settings.rssSectionTitle')}
+              </h4>
+              <label className="inline-flex items-center gap-2 text-xs text-slate-200 font-medium shrink-0">
+                <input
+                  type="checkbox"
+                  checked={!!rssCfg.enabled}
+                  onChange={(e) => {
+                    const enabled = e.target.checked;
+                    const patch: Record<string, any> = { enabled };
+                    if (enabled && !String(rssCfg.token || '').trim()) {
+                      try {
+                        patch.token = generateRandomRSSToken();
+                      } catch {
+                        // Leave blank if browser crypto API is unavailable
+                      }
+                    }
+                    if (rssErr) setRssErr('');
+                    updateRSS(patch);
+                  }}
+                />
+                {t('settings.enableRSS')}
+              </label>
+            </div>
+
+            <SecretTokenInput
+              id="rss-token-input"
+              label={t('settings.rssToken')}
+              value={rssCfg.token || ''}
+              placeholder={t('settings.rssTokenPlaceholder')}
+              generateLabel={t('settings.tokenGenerate')}
+              copyLabel={t('settings.tokenCopy')}
+              copiedLabel={t('settings.tokenCopied')}
+              error={rssErr}
+              onFocusChange={setRssTokenFocused}
+              onChange={(nextVal) => {
+                updateRSS({ token: nextVal });
+                if (rssErr) setRssErr('');
+              }}
+            />
+
+            <div className="rounded-lg border border-slate-800/80 bg-slate-900/50 p-3 space-y-2">
+              <div className="text-slate-400">{t('settings.rssItemsLabel')}</div>
+              <div className="flex flex-wrap gap-x-4 gap-y-2">
+                <label className="flex items-center gap-1.5 text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={!!rssCfg.sms}
+                    onChange={(e) => updateRSS({ sms: e.target.checked })}
+                  />
+                  {t('settings.rssSMS')}
+                </label>
+                <label className="flex items-center gap-1.5 text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={!!rssCfg.calls}
+                    onChange={(e) => updateRSS({ calls: e.target.checked })}
+                  />
+                  {t('settings.rssCalls')}
+                </label>
+                <label className="flex items-center gap-1.5 text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={!!rssCfg.status}
+                    onChange={(e) => updateRSS({ status: e.target.checked })}
+                  />
+                  {t('settings.rssStatus')}
+                </label>
+              </div>
+              <p className="text-[11px] text-slate-500">{t('settings.rssStatusHint')}</p>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-2">
+                <input
+                  readOnly
+                  value={rssDisplayURL}
+                  placeholder={`${window.location.origin}/api/rss?token=...`}
+                  className="flex-1 min-w-0 rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-[11px] text-slate-300"
+                />
+                <button
+                  type="button"
+                  disabled={!rssURL}
+                  onClick={handleCopyRSSLink}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 transition disabled:opacity-40 disabled:pointer-events-none shrink-0"
+                >
+                  {rssCopied ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  {rssCopied ? t('settings.rssCopied') : t('settings.rssCopyLink')}
+                </button>
+              </div>
+              {rssUnsaved && (
+                <p className="text-[11px] text-amber-300">{t('settings.rssUnsavedHint')}</p>
+              )}
+            </div>
+          </section>
+        </div>
+      </div>
+
+      {/* Standalone SMS API module */}
+      <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+            <Send className="w-4 h-4 text-sky-400" />
+            {t('settings.smsAPITitle')}
+          </h3>
+          <label className="inline-flex items-center gap-2 text-xs text-slate-200 font-medium shrink-0">
+            <input
+              type="checkbox"
+              checked={!!smsAPICfg.enabled}
+              onChange={(e) => {
+                const enabled = e.target.checked;
+                const patch: Record<string, any> = { enabled };
+                if (enabled && !String(smsAPICfg.token || '').trim()) {
+                  try {
+                    patch.token = generateRandomRSSToken();
+                  } catch {
+                    // Leave blank if browser crypto API is unavailable
+                  }
+                }
+                if (smsAPIErr) setSmsAPIErr('');
+                updateSMSAPI(patch);
+              }}
+            />
+            {t('settings.enableSMSAPI')}
+          </label>
+        </div>
+
+        <div className="space-y-3 text-xs">
+          <SecretTokenInput
+            id="sms-api-token-input"
+            label={t('settings.smsAPIToken')}
+            value={smsAPICfg.token || ''}
+            placeholder={t('settings.smsAPITokenPlaceholder')}
+            generateLabel={t('settings.tokenGenerate')}
+            copyLabel={t('settings.tokenCopy')}
+            copiedLabel={t('settings.tokenCopied')}
+            error={smsAPIErr}
+            onChange={(nextVal) => {
+              updateSMSAPI({ token: nextVal });
+              if (smsAPIErr) setSmsAPIErr('');
+            }}
+          />
+
+          <p className="text-[11px] text-slate-500 font-mono break-all">
+            {t('settings.smsAPIHint', { origin: window.location.origin })}
+          </p>
+          {smsAPIUnsaved && (
+            <p className="text-[11px] text-amber-300">{t('settings.smsAPIUnsavedHint')}</p>
+          )}
         </div>
       </div>
 

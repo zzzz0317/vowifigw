@@ -9,6 +9,7 @@ export const LoginView: React.FC = () => {
   const login = useGatewayStore((s) => s.login);
   const loginSubmitting = useGatewayStore((s) => s.loginSubmitting);
   const loginError = useGatewayStore((s) => s.loginError);
+  const showInitialPasswordHint = useGatewayStore((s) => s.showInitialPasswordHint);
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
 
@@ -80,11 +81,13 @@ export const LoginView: React.FC = () => {
           </button>
         </form>
 
-        <p className="mt-5 text-[11px] leading-relaxed text-slate-500">
-          {t('login.hintBefore')}
-          <code className="mx-1 text-slate-400">VOWIFIGW_ADMIN_PASSWORD</code>
-          {t('login.hintAfter')}
-        </p>
+        {showInitialPasswordHint && (
+          <p className="mt-5 text-[11px] leading-relaxed text-slate-500">
+            {t('login.hintBefore')}
+            <code className="mx-1 text-slate-400">VOWIFIGW_ADMIN_PASSWORD</code>
+            {t('login.hintAfter')}
+          </p>
+        )}
 
         <div className="mt-5 pt-4 border-t border-slate-800/80 flex items-center justify-center">
           <a

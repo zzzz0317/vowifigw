@@ -24,6 +24,7 @@ interface IncomingCallAlert {
 interface GatewayState {
   authStatus: AuthStatus;
   authUsername: string;
+  showInitialPasswordHint: boolean;
   loginSubmitting: boolean;
   loginError: string;
   activeTab: TabKey;
@@ -111,21 +112,39 @@ function resetAuthenticatedData() {
   };
 }
 
-function handleUnauthorized() {
+function handleUnauthorized(showInitialPasswordHint?: boolean) {
   csrfToken = '';
   stopRealtimeWebSocket();
+  const hasHint = typeof showInitialPasswordHint === 'boolean';
   useGatewayStore.setState({
     authStatus: 'unauthenticated',
     authUsername: '',
+    showInitialPasswordHint: hasHint ? showInitialPasswordHint : false,
     loginSubmitting: false,
     loginError: '',
     ...resetAuthenticatedData(),
   });
+  if (!hasHint) {
+    void fetch('/api/auth/session', { credentials: 'same-origin' })
+      .then((res) => res.json().catch(() => ({})))
+      .then((data) => {
+        if (
+          typeof data?.show_initial_password_hint === 'boolean' &&
+          useGatewayStore.getState().authStatus === 'unauthenticated'
+        ) {
+          useGatewayStore.setState({
+            showInitialPasswordHint: data.show_initial_password_hint,
+          });
+        }
+      })
+      .catch(() => {});
+  }
 }
 
 export const useGatewayStore = create<GatewayState>((set, get) => ({
   authStatus: 'checking',
   authUsername: '',
+  showInitialPasswordHint: false,
   loginSubmitting: false,
   loginError: '',
   activeTab: 'overview',
@@ -266,19 +285,32 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
     try {
       const res = await fetch('/api/auth/session', { credentials: 'same-origin' });
       const data = await res.json().catch(() => ({}));
+      const showInitialPasswordHint = Boolean(data.show_initial_password_hint);
       if (data.language) {
         set({ language: normalizeLanguage(data.language) });
       }
       if (data.authenticated) {
         csrfToken = data.csrf_token || '';
-        set({ authStatus: 'authenticated', authUsername: data.username || '' });
+        set({
+          authStatus: 'authenticated',
+          authUsername: data.username || '',
+          showInitialPasswordHint,
+        });
       } else {
         csrfToken = '';
-        set({ authStatus: 'unauthenticated', authUsername: '' });
+        set({
+          authStatus: 'unauthenticated',
+          authUsername: '',
+          showInitialPasswordHint,
+        });
       }
     } catch {
       csrfToken = '';
-      set({ authStatus: 'unauthenticated', authUsername: '' });
+      set({
+        authStatus: 'unauthenticated',
+        authUsername: '',
+        showInitialPasswordHint: false,
+      });
     }
   },
 
@@ -321,12 +353,19 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
   },
 
   logout: async () => {
+    let showHint: boolean | undefined;
     try {
-      await apiFetch('/api/auth/logout', { method: 'POST' });
+      const data = await apiFetch<{ ok: boolean; show_initial_password_hint?: boolean }>(
+        '/api/auth/logout',
+        { method: 'POST' },
+      );
+      if (typeof data?.show_initial_password_hint === 'boolean') {
+        showHint = data.show_initial_password_hint;
+      }
     } catch {
       // The local UI still clears its authenticated state below.
     }
-    handleUnauthorized();
+    handleUnauthorized(showHint);
   },
 
   changeCredentials: async (currentPassword, username, newPassword) => {
@@ -458,7 +497,11 @@ export function startRealtimeWebSocket() {
         .then((res) => res.json().catch(() => ({})))
         .then((data) => {
           if (!data?.authenticated) {
-            handleUnauthorized();
+            handleUnauthorized(
+              typeof data?.show_initial_password_hint === 'boolean'
+                ? data.show_initial_password_hint
+                : undefined,
+            );
             return;
           }
           if (wsStarted) {

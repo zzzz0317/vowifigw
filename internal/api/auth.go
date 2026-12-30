@@ -157,17 +157,19 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	session, ok := s.sessionForRequest(r)
 	if !ok {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"authenticated": false,
-			"language":      s.currentLanguage(),
+			"authenticated":              false,
+			"language":                   s.currentLanguage(),
+			"show_initial_password_hint": s.showInitialPasswordHint(),
 		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"authenticated": true,
-		"username":      session.Username,
-		"csrf_token":    session.CSRFToken,
-		"expires_at":    session.ExpiresAt,
-		"language":      s.currentLanguage(),
+		"authenticated":              true,
+		"username":                   session.Username,
+		"csrf_token":                 session.CSRFToken,
+		"expires_at":                 session.ExpiresAt,
+		"language":                   s.currentLanguage(),
+		"show_initial_password_hint": s.showInitialPasswordHint(),
 	})
 }
 
@@ -179,7 +181,20 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.clearSessionCookie(w, r)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                         true,
+		"show_initial_password_hint": s.showInitialPasswordHint(),
+	})
+}
+
+// showInitialPasswordHint reports whether the login view should display the
+// first-start bootstrap password hint (shown only when no SIM line configs
+// have been created yet).
+func (s *Server) showInitialPasswordHint() bool {
+	if s.cfgMgr == nil {
+		return false
+	}
+	return len(s.cfgMgr.Snapshot().Lines) == 0
 }
 
 // handleChangeCredentials updates the management username and/or password.

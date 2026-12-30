@@ -440,3 +440,129 @@ func TestWebSocketRequiresSessionAndSameOrigin(t *testing.T) {
 		t.Fatalf("unexpected WebSocket message type=%v data=%q err=%v", typ, data, err)
 	}
 }
+
+func TestSessionAndLogoutShowInitialPasswordHint(t *testing.T) {
+	cfgMgr, err := config.LoadOrInit(filepath.Join(t.TempDir(), "config.yaml"))
+	if err != nil {
+		t.Fatalf("LoadOrInit: %v", err)
+	}
+	s := &Server{
+		cfgMgr:  cfgMgr,
+		authMgr: newAuthTestManager(t),
+		logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		mux:     http.NewServeMux(),
+	}
+	s.registerRoutes()
+
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := ts.Client()
+	client.Jar = jar
+
+	getSession := func() map[string]any {
+		t.Helper()
+		resp, err := client.Get(ts.URL + "/api/auth/session")
+		if err != nil {
+			t.Fatalf("GET /api/auth/session: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("session status = %d, want 200", resp.StatusCode)
+		}
+		var body map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			t.Fatalf("decode session: %v", err)
+		}
+		return body
+	}
+
+	// Zero line configs: show_initial_password_hint must be true and never leak lines.
+	sess := getSession()
+	if authd, _ := sess["authenticated"].(bool); authd {
+		t.Fatal("anonymous session reported as authenticated")
+	}
+	if show, ok := sess["show_initial_password_hint"].(bool); !ok || !show {
+		t.Fatalf("show_initial_password_hint = %v (ok=%v), want true", sess["show_initial_password_hint"], ok)
+	}
+	if _, leaked := sess["lines"]; leaked {
+		t.Fatal("session response leaks lines")
+	}
+
+	// Add 1 valid line config: hint must turn false.
+	if _, err := cfgMgr.UpsertLine(config.LineConfig{
+		ID:          "1",
+		Name:        "SIM 1",
+		ICCID:       "8944111111111111111",
+		IMSI:        "234101234567890",
+		IMEI:        "353912101234567",
+		SIPAccounts: []config.SIPAccount{{Username: "sim1", Password: "secret-password"}},
+	}); err != nil {
+		t.Fatalf("UpsertLine: %v", err)
+	}
+
+	sess = getSession()
+	if show, ok := sess["show_initial_password_hint"].(bool); !ok || show {
+		t.Fatalf("show_initial_password_hint after UpsertLine = %v (ok=%v), want false", sess["show_initial_password_hint"], ok)
+	}
+
+	// Login and logout must report show_initial_password_hint == false.
+	loginReq, err := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/login",
+		strings.NewReader(`{"username":"admin","password":"`+testAdminPassword+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginResp, err := client.Do(loginReq)
+	if err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	var loginBody struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	if err := json.NewDecoder(loginResp.Body).Decode(&loginBody); err != nil {
+		loginResp.Body.Close()
+		t.Fatalf("decode login: %v", err)
+	}
+	loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("login status = %d, want 200", loginResp.StatusCode)
+	}
+
+	logoutReq, err := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/logout", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logoutReq.Header.Set(csrfHeaderName, loginBody.CSRFToken)
+	logoutResp, err := client.Do(logoutReq)
+	if err != nil {
+		t.Fatalf("logout: %v", err)
+	}
+	defer logoutResp.Body.Close()
+	if logoutResp.StatusCode != http.StatusOK {
+		t.Fatalf("logout status = %d, want 200", logoutResp.StatusCode)
+	}
+	var logoutBody map[string]any
+	if err := json.NewDecoder(logoutResp.Body).Decode(&logoutBody); err != nil {
+		t.Fatalf("decode logout: %v", err)
+	}
+	if okVal, _ := logoutBody["ok"].(bool); !okVal {
+		t.Fatalf("logout ok = %v, want true", logoutBody["ok"])
+	}
+	if show, ok := logoutBody["show_initial_password_hint"].(bool); !ok || show {
+		t.Fatalf("logout show_initial_password_hint = %v (ok=%v), want false", logoutBody["show_initial_password_hint"], ok)
+	}
+
+	// Deleting the only line config brings the count back to 0: hint turns true again.
+	if !cfgMgr.DeleteLine("1") {
+		t.Fatal("DeleteLine returned false")
+	}
+	sess = getSession()
+	if show, ok := sess["show_initial_password_hint"].(bool); !ok || !show {
+		t.Fatalf("show_initial_password_hint after DeleteLine = %v (ok=%v), want true", sess["show_initial_password_hint"], ok)
+	}
+}

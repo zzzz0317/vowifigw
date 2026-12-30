@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -338,5 +339,157 @@ func TestLineAPIMasksPreservesAndClearsLineTelegramToken(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), `"has_token":false`) {
 		t.Fatalf("cleared response did not report has_token=false: %s", rec.Body.String())
+	}
+}
+
+func TestSettingsAndLineAPISMTPSecretsValidationAndAntiExfil(t *testing.T) {
+	s := newCredentialTestServer(t)
+	const (
+		smtpPass      = "smtp-secret-2026"
+		smtpProxyPass = "smtp-proxy-secret-2026"
+	)
+
+	// Save valid global SMTP settings.
+	payload := `{"notifications":{"smtp":{
+		"enabled":true,"host":"smtp.example.com","port":465,"encryption":"tls",
+		"username":"bot@example.com","password":"` + smtpPass + `",
+		"from":"VoWiFiGW <bot@example.com>","to":"alerts@example.com",
+		"disconnect_alert":true,"alert_repeat_interval_sec":600,
+		"proxy":{"enabled":true,"address":"127.0.0.1:1080","username":"smtpproxy","password":"` + smtpProxyPass + `"}
+	}}}`
+	rec := runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, payload)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("save SMTP settings status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), smtpPass) || strings.Contains(rec.Body.String(), smtpProxyPass) {
+		t.Fatalf("SMTP settings response leaked secret: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"has_password":true`) {
+		t.Fatalf("SMTP settings response lacks has_password=true: %s", rec.Body.String())
+	}
+
+	// Omitted/blank updates preserve secrets and other fields.
+	preserve := `{"notifications":{"smtp":{"to":"alerts2@example.com","password":""}}}`
+	rec = runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, preserve)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("preserve SMTP settings status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	sm := s.cfgMgr.Snapshot().Notifications.SMTP
+	if sm.Password != smtpPass || sm.Proxy.Password != smtpProxyPass || sm.To != "alerts2@example.com" || sm.AlertRepeatIntervalSec != 600 {
+		t.Fatalf("SMTP preserve failed: %+v", sm)
+	}
+
+	// Validation errors return 400.
+	for _, bad := range []string{
+		`{"notifications":{"smtp":{"port":70000}}}`,
+		`{"notifications":{"smtp":{"encryption":"rot13"}}}`,
+		`{"notifications":{"smtp":{"host":"smtp.example.com:587"}}}`,
+		`{"notifications":{"smtp":{"from":"not-an-email"}}}`,
+		`{"notifications":{"smtp":{"to":"bad-recipient"}}}`,
+		`{"notifications":{"smtp":{"alert_repeat_interval_sec":-1}}}`,
+		`{"notifications":{"smtp":{"enabled":true,"host":""}}}`,
+	} {
+		rec = runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, bad)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("bad SMTP payload %s status=%d body=%s, want 400", bad, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Anti-exfiltration: /api/smtp/test MUST NOT reuse saved password when host/port/encryption/username differ.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	wireAuthCh := make(chan string, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "220 mock\r\n")
+		buf := make([]byte, 4096)
+		var all strings.Builder
+		for {
+			n, err := conn.Read(buf)
+			if n > 0 {
+				chunk := string(buf[:n])
+				all.WriteString(chunk)
+				upper := strings.ToUpper(chunk)
+				switch {
+				case strings.HasPrefix(upper, "EHLO"):
+					_, _ = io.WriteString(conn, "250-mock\r\n250 AUTH PLAIN\r\n")
+				case strings.HasPrefix(upper, "AUTH PLAIN"):
+					wireAuthCh <- chunk
+					_, _ = io.WriteString(conn, "535 auth rejected\r\n")
+					return
+				case strings.HasPrefix(upper, "QUIT"):
+					_, _ = io.WriteString(conn, "221 bye\r\n")
+					return
+				default:
+					_, _ = io.WriteString(conn, "250 OK\r\n")
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	testMismatch := `{"host":"127.0.0.1","port":` + portStr + `,"encryption":"none","username":"bot@example.com","from":"bot@example.com","to":"x@example.com"}`
+	rec = runJSONHandler(t, s.handleTestSMTP, http.MethodPost, testMismatch)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":false`) {
+		t.Fatalf("expected ok:false on mismatched test SMTP, got status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	select {
+	case rawAuth := <-wireAuthCh:
+		// base64("\x00bot@example.com\x00smtp-secret-2026") = "AGJvdEBleGFtcGxlLmNvbQBzbXRwLXNlY3JldC0yMDI2"
+		if strings.Contains(rawAuth, "AGJvdEBleGFtcGxlLmNvbQBzbXRwLXNlY3JldC0yMDI2") || strings.Contains(rawAuth, smtpPass) {
+			t.Fatalf("anti-exfiltration failed: saved SMTP password sent to mismatched host: %q", rawAuth)
+		}
+	default:
+		t.Fatal("mock SMTP server did not receive AUTH PLAIN line")
+	}
+	testMissingTo := `{"host":"smtp.example.com","port":587,"encryption":"starttls","username":"bot@example.com","from":"bot@example.com","to":""}`
+	rec = runJSONHandler(t, s.handleTestSMTP, http.MethodPost, testMissingTo)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":false`) {
+		t.Fatalf("expected ok:false on empty test recipient, got status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Clear passwords via clear_password / clear_proxy_password.
+	clearPayload := `{"notifications":{"smtp":{"clear_password":true,"clear_proxy_password":true}}}`
+	rec = runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, clearPayload)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear SMTP secrets status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	sm = s.cfgMgr.Snapshot().Notifications.SMTP
+	if sm.Password != "" || sm.Proxy.Password != "" || sm.HasPassword || sm.Proxy.HasPassword {
+		t.Fatalf("clear flags did not clear SMTP secrets: %+v", sm)
+	}
+
+	// Line API validates notifications.smtp.to.
+	badLine := `{
+		"id":"1","name":"SMTP Line","enabled":false,
+		"iccid":"8944100000000000001","imsi":"234101000000001",
+		"sip_accounts":[{"username":"alice","password":"pw1"}],
+		"notifications":{"smtp":{"push_mode":"custom","alert_mode":"both","to":"not-email"}}
+	}`
+	rec = runJSONHandler(t, s.handleUpsertLine, http.MethodPost, badLine)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid line smtp.to status=%d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+	goodLine := `{
+		"id":"1","name":"SMTP Line","enabled":false,
+		"iccid":"8944100000000000001","imsi":"234101000000001",
+		"sip_accounts":[{"username":"alice","password":"pw1"}],
+		"notifications":{"smtp":{"push_mode":"custom","alert_mode":"both","to":"line@example.com"}}
+	}`
+	rec = runJSONHandler(t, s.handleUpsertLine, http.MethodPost, goodLine)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid line smtp.to status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"to":"line@example.com"`) {
+		t.Fatalf("line response missing smtp.to: %s", rec.Body.String())
 	}
 }

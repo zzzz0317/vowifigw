@@ -15,7 +15,7 @@ VoWiFiGW is a self-hosted, multi-SIM **VoWiFi (Voice & SMS over Wi-Fi) → SIP**
 - **Voice**: AMR-NB ↔ G.711 PCMU media bridge, an integrated browser softphone, and local SIP access.
 - **SIP access**: Unified port routing by SIP account, per-line port blocks, or both; UDP, TCP, and TLS transports with Digest authentication.
 - **Web management console**: Live line overview, SMS center, softphone, streaming logs, configuration, and English/Simplified-Chinese UI.
-- **Notifications & Feeds**: Webhook HTTP POST callbacks ([API & Webhook Reference](docs/api-and-webhook.md)), Telegram alerts (incoming SMS/calls, disconnect/recovery, with an independent proxy setting), and a token-authenticated RSS feed for line status, SMS, and calls.
+- **Notifications & Feeds**: Webhook HTTP POST callbacks ([API & Webhook Reference](docs/api-and-webhook.md)), Telegram and SMTP email notifications (incoming SMS/calls, disconnect/recovery alerts, independent proxy settings, and per-line target overrides), and a token-authenticated RSS feed for line status, SMS, and calls.
 - **eSIM management**: Local `lpac` integration and ESTKme Max/Plus+ profile switching (see the status note below).
 
 ## Why VoWiFiGW

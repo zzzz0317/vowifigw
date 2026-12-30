@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import type {
   ActiveCall,
   CallRecord,
+  GlobalSMTPSummary,
   GlobalTelegramSummary,
   LineConfig,
   LineStatus,
@@ -42,6 +43,7 @@ interface GatewayState {
   defaultUserAgent: string;
   globalSocks5: SOCKS5Config;
   globalTelegram: GlobalTelegramSummary;
+  globalSMTP: GlobalSMTPSummary;
   language: Language;
 
   setActiveTab: (t: TabKey) => void;
@@ -62,6 +64,7 @@ interface GatewayState {
   setDefaultUserAgent: (ua: string) => void;
   setGlobalSocks5: (cfg: SOCKS5Config) => void;
   setGlobalTelegram: (cfg: GlobalTelegramSummary) => void;
+  setGlobalSMTP: (cfg: GlobalSMTPSummary) => void;
   setLanguage: (language: Language) => void;
 
   checkSession: () => Promise<void>;
@@ -164,6 +167,7 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
   defaultUserAgent: 'iOS/26.6 iPhone',
   globalSocks5: { enabled: false, address: '', ip_family: 'prefer_ipv4' },
   globalTelegram: { enabled: false, has_token: false, chat_id: '', disconnect_alert: true },
+  globalSMTP: { enabled: false, host: '', to: '', disconnect_alert: true },
   language: DEFAULT_LANGUAGE,
 
   setActiveTab: (activeTab) => set({ activeTab }),
@@ -284,6 +288,7 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
   setDefaultUserAgent: (defaultUserAgent) => set({ defaultUserAgent }),
   setGlobalSocks5: (globalSocks5) => set({ globalSocks5 }),
   setGlobalTelegram: (globalTelegram) => set({ globalTelegram }),
+  setGlobalSMTP: (globalSMTP) => set({ globalSMTP }),
   setLanguage: (language) => set({ language }),
 
   checkSession: async () => {
@@ -403,6 +408,7 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
           epdg?: { socks5?: SOCKS5Config };
           notifications?: {
             telegram?: Partial<GlobalTelegramSummary>;
+            smtp?: Partial<GlobalSMTPSummary>;
           };
         };
       }>('/api/settings').catch(() => ({
@@ -428,6 +434,17 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
                 : true,
           }
         : get().globalTelegram,
+      globalSMTP: sData.settings?.notifications?.smtp
+        ? {
+            enabled: Boolean(sData.settings.notifications.smtp.enabled),
+            host: String(sData.settings.notifications.smtp.host || ''),
+            to: String(sData.settings.notifications.smtp.to || ''),
+            disconnect_alert:
+              typeof sData.settings.notifications.smtp.disconnect_alert === 'boolean'
+                ? sData.settings.notifications.smtp.disconnect_alert
+                : true,
+          }
+        : get().globalSMTP,
       language: sData.settings?.language
         ? normalizeLanguage(sData.settings.language)
         : get().language,

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -24,6 +25,11 @@ import (
 	"github.com/zzzz0317/vowifigw/internal/supervisor"
 )
 
+type channelAlertState struct {
+	alertSent   bool
+	lastAlertAt time.Time
+}
+
 type lineAlertState struct {
 	lineID              string
 	name                string
@@ -31,9 +37,9 @@ type lineAlertState struct {
 	msisdn              string
 	online              bool
 	incidentActive      bool
-	alertSent           bool
+	telegramAlert       channelAlertState
+	smtpAlert           channelAlertState
 	incidentStartedAt   time.Time
-	lastAlertAt         time.Time
 	currentPhase        supervisor.LinePhase
 	currentReasonCode   string
 	currentReasonText   string
@@ -44,13 +50,15 @@ type lineAlertState struct {
 }
 
 // Dispatcher asynchronously delivers inbound SMS, incoming Call, and line disconnect/recovery push alerts
-// to Webhook & Telegram without ever blocking the IMS, SMS, or supervisor workers.
+// to Webhook, Telegram & SMTP without ever blocking the IMS, SMS, or supervisor workers.
 type Dispatcher struct {
 	cfgMgr         *config.Manager
 	client         *http.Client
 	logger         *slog.Logger
 	nowFn          func() time.Time
 	sendTelegramFn func(tg config.TelegramConfig, htmlText string)
+	sendSMTPFn     func(cfg config.SMTPConfig, subject, body string)
+	smtpRootCAs    *x509.CertPool
 
 	alertMu           sync.Mutex
 	ctx               context.Context
@@ -104,7 +112,7 @@ func formatStartupMessage(lang string, enabledLines []config.LineConfig) string 
 	return b.String()
 }
 
-// NotifyStartup sends a startup Telegram notification (when disconnect alerts are enabled)
+// NotifyStartup sends a startup notification (when Telegram/SMTP disconnect alerts are enabled)
 // and suppresses transient disconnect/fault alerts during grace so initial USB probing
 // and tunnel establishment do not trigger false alarms.
 func (d *Dispatcher) NotifyStartup(grace time.Duration) {
@@ -113,8 +121,10 @@ func (d *Dispatcher) NotifyStartup(grace time.Duration) {
 	}
 	snap := d.cfgMgr.Snapshot()
 	tg := snap.Notifications.Telegram
+	smtpCfg := snap.Notifications.SMTP
 	lang := config.NormalizeLanguage(snap.Language)
-	targets := resolveGlobalTelegramAlertTarget(tg)
+	tgTargets := resolveGlobalTelegramAlertTarget(tg)
+	smtpTargets := resolveGlobalSMTPAlertTarget(smtpCfg)
 
 	var enabledLines []config.LineConfig
 	for _, l := range snap.Lines {
@@ -133,8 +143,12 @@ func (d *Dispatcher) NotifyStartup(grace time.Duration) {
 	}
 	d.alertMu.Unlock()
 
-	if len(targets) > 0 {
-		d.dispatchHTMLTargets(targets, formatStartupMessage(lang, enabledLines))
+	if len(tgTargets) > 0 {
+		d.dispatchHTMLTargets(tgTargets, formatStartupMessage(lang, enabledLines))
+	}
+	if len(smtpTargets) > 0 {
+		subject, body := formatStartupEmail(lang, enabledLines)
+		d.dispatchSMTPTargets(smtpTargets, subject, body)
 	}
 }
 
@@ -156,6 +170,20 @@ func (d *Dispatcher) dispatchHTML(tg config.TelegramConfig, htmlText string) {
 func (d *Dispatcher) dispatchHTMLTargets(targets []config.TelegramConfig, htmlText string) {
 	for _, target := range targets {
 		d.dispatchHTML(target, htmlText)
+	}
+}
+
+func (d *Dispatcher) dispatchSMTP(cfg config.SMTPConfig, subject, body string) {
+	if d.sendSMTPFn != nil {
+		d.sendSMTPFn(cfg, subject, body)
+		return
+	}
+	go d.postSMTPMessage(cfg, subject, body)
+}
+
+func (d *Dispatcher) dispatchSMTPTargets(targets []config.SMTPConfig, subject, body string) {
+	for _, target := range targets {
+		d.dispatchSMTP(target, subject, body)
 	}
 }
 
@@ -182,6 +210,31 @@ func resolveLineAlertTargets(snap config.Config, lineID string, fallbackLine *co
 		return config.ResolveLineTelegramTargets(tg, fallbackLine.Notifications.Telegram, fallbackLine.Notifications.Telegram.AlertMode)
 	}
 	return config.ResolveLineTelegramTargets(tg, config.LineTelegramConfig{}, config.NotifyTargetGlobal)
+}
+
+func resolveGlobalSMTPAlertTarget(smtpCfg config.SMTPConfig) []config.SMTPConfig {
+	if !smtpCfg.Enabled || !smtpCfg.DisconnectAlert {
+		return nil
+	}
+	return config.ResolveLineSMTPTargets(smtpCfg, config.LineSMTPConfig{}, config.NotifyTargetGlobal)
+}
+
+func resolveLineSMTPAlertTargets(snap config.Config, lineID string, fallbackLine *config.LineConfig) []config.SMTPConfig {
+	smtpCfg := snap.Notifications.SMTP
+	if !smtpCfg.Enabled || !smtpCfg.DisconnectAlert {
+		return nil
+	}
+	if lineID != "" {
+		for _, l := range snap.Lines {
+			if l.ID == lineID {
+				return config.ResolveLineSMTPTargets(smtpCfg, l.Notifications.SMTP, l.Notifications.SMTP.AlertMode)
+			}
+		}
+	}
+	if fallbackLine != nil {
+		return config.ResolveLineSMTPTargets(smtpCfg, fallbackLine.Notifications.SMTP, fallbackLine.Notifications.SMTP.AlertMode)
+	}
+	return config.ResolveLineSMTPTargets(smtpCfg, config.LineSMTPConfig{}, config.NotifyTargetGlobal)
 }
 
 func updateAlertIdentity(ls *lineAlertState, name, imsi, msisdn string) {
@@ -294,17 +347,20 @@ func formatAlertMessage(kind, lang string, ls *lineAlertState, downtime time.Dur
 	return b.String()
 }
 
-// ObserveLineStatus tracks per-line fault/offline incidents and dispatches immediate Telegram
-// disconnect alerts, periodic unrecovered reminders, and recovery notifications.
+// ObserveLineStatus tracks per-line fault/offline incidents and dispatches immediate Telegram/SMTP
+// disconnect alerts, periodic unrecovered reminders, and recovery notifications independently per channel.
 func (d *Dispatcher) ObserveLineStatus(st supervisor.LineStatus) {
 	if d.cfgMgr == nil {
 		return
 	}
 	snap := d.cfgMgr.Snapshot()
 	tg := snap.Notifications.Telegram
+	smtpCfg := snap.Notifications.SMTP
 	lang := config.NormalizeLanguage(snap.Language)
-	targets := resolveLineAlertTargets(snap, st.LineID, nil)
-	alertsOn := len(targets) > 0
+	tgTargets := resolveLineAlertTargets(snap, st.LineID, nil)
+	smtpTargets := resolveLineSMTPAlertTargets(snap, st.LineID, nil)
+	tgOn := len(tgTargets) > 0
+	smtpOn := len(smtpTargets) > 0
 
 	name, imsi, msisdn := st.Name, st.IMSI, st.MSISDN
 	if (name == "" || imsi == "" || msisdn == "") && st.LineID != "" {
@@ -321,7 +377,8 @@ func (d *Dispatcher) ObserveLineStatus(st supervisor.LineStatus) {
 		}
 	}
 
-	var msgToSend string
+	var tgMsg string
+	var smtpSubject, smtpBody string
 	d.alertMu.Lock()
 	if d.ctx != nil && d.ctx.Err() != nil {
 		d.alertMu.Unlock()
@@ -346,16 +403,17 @@ func (d *Dispatcher) ObserveLineStatus(st supervisor.LineStatus) {
 	updateAlertIdentity(ls, name, imsi, msisdn)
 
 	if st.Phase == supervisor.PhaseRegistered {
-		shouldNotifyRecovery := ls.incidentActive && ls.alertSent
+		tgRecover := ls.incidentActive && ls.telegramAlert.alertSent
+		smtpRecover := ls.incidentActive && ls.smtpAlert.alertSent
 		var downtime time.Duration
-		if shouldNotifyRecovery {
+		if tgRecover || smtpRecover {
 			downtime = max(time.Duration(0), now.Sub(ls.incidentStartedAt))
 		}
 		ls.online = true
 		ls.incidentActive = false
-		ls.alertSent = false
+		ls.telegramAlert = channelAlertState{}
+		ls.smtpAlert = channelAlertState{}
 		ls.incidentStartedAt = time.Time{}
-		ls.lastAlertAt = time.Time{}
 		ls.currentPhase = st.Phase
 		ls.currentReasonCode = ""
 		ls.currentReasonText = ""
@@ -363,12 +421,18 @@ func (d *Dispatcher) ObserveLineStatus(st supervisor.LineStatus) {
 		ls.lastFaultReasonCode = ""
 		ls.lastFaultReason = ""
 		ls.lastFaultTunnelDown = false
-		if shouldNotifyRecovery && alertsOn {
-			msgToSend = formatAlertMessage("recovery", lang, ls, downtime)
+		if tgRecover && tgOn {
+			tgMsg = formatAlertMessage("recovery", lang, ls, downtime)
+		}
+		if smtpRecover && smtpOn {
+			smtpSubject, smtpBody = formatAlertEmail("recovery", lang, ls, downtime)
 		}
 		d.alertMu.Unlock()
-		if msgToSend != "" {
-			d.dispatchHTMLTargets(targets, msgToSend)
+		if tgMsg != "" {
+			d.dispatchHTMLTargets(tgTargets, tgMsg)
+		}
+		if smtpSubject != "" {
+			d.dispatchSMTPTargets(smtpTargets, smtpSubject, smtpBody)
 		}
 		return
 	}
@@ -403,27 +467,39 @@ func (d *Dispatcher) ObserveLineStatus(st supervisor.LineStatus) {
 	if !ls.incidentActive {
 		ls.incidentActive = true
 		ls.incidentStartedAt = now
-		if alertsOn && !d.inStartupGraceLocked(now) {
-			ls.alertSent = true
-			ls.lastAlertAt = now
-			msgToSend = formatAlertMessage("alert", lang, ls, 0)
+	}
+	inGrace := d.inStartupGraceLocked(now)
+	if tgOn && !inGrace {
+		if !ls.telegramAlert.alertSent {
+			ls.telegramAlert.alertSent = true
+			ls.telegramAlert.lastAlertAt = now
+			tgMsg = formatAlertMessage("alert", lang, ls, 0)
+		} else if tg.AlertRepeatIntervalSec > 0 &&
+			now.Sub(ls.telegramAlert.lastAlertAt) >= time.Duration(tg.AlertRepeatIntervalSec)*time.Second {
+			downtime := max(time.Duration(0), now.Sub(ls.incidentStartedAt))
+			ls.telegramAlert.lastAlertAt = now
+			tgMsg = formatAlertMessage("repeat", lang, ls, downtime)
 		}
-	} else if !ls.alertSent {
-		if alertsOn && !d.inStartupGraceLocked(now) {
-			ls.alertSent = true
-			ls.lastAlertAt = now
-			msgToSend = formatAlertMessage("alert", lang, ls, 0)
+	}
+	if smtpOn && !inGrace {
+		if !ls.smtpAlert.alertSent {
+			ls.smtpAlert.alertSent = true
+			ls.smtpAlert.lastAlertAt = now
+			smtpSubject, smtpBody = formatAlertEmail("alert", lang, ls, 0)
+		} else if smtpCfg.AlertRepeatIntervalSec > 0 &&
+			now.Sub(ls.smtpAlert.lastAlertAt) >= time.Duration(smtpCfg.AlertRepeatIntervalSec)*time.Second {
+			downtime := max(time.Duration(0), now.Sub(ls.incidentStartedAt))
+			ls.smtpAlert.lastAlertAt = now
+			smtpSubject, smtpBody = formatAlertEmail("repeat", lang, ls, downtime)
 		}
-	} else if alertsOn && tg.AlertRepeatIntervalSec > 0 &&
-		now.Sub(ls.lastAlertAt) >= time.Duration(tg.AlertRepeatIntervalSec)*time.Second {
-		downtime := max(time.Duration(0), now.Sub(ls.incidentStartedAt))
-		ls.lastAlertAt = now
-		msgToSend = formatAlertMessage("repeat", lang, ls, downtime)
 	}
 	d.alertMu.Unlock()
 
-	if msgToSend != "" {
-		d.dispatchHTMLTargets(targets, msgToSend)
+	if tgMsg != "" {
+		d.dispatchHTMLTargets(tgTargets, tgMsg)
+	}
+	if smtpSubject != "" {
+		d.dispatchSMTPTargets(smtpTargets, smtpSubject, smtpBody)
 	}
 }
 
@@ -435,17 +511,25 @@ func (d *Dispatcher) CheckPendingAlerts() {
 	}
 	snap := d.cfgMgr.Snapshot()
 	tg := snap.Notifications.Telegram
+	smtpCfg := snap.Notifications.SMTP
 	lang := config.NormalizeLanguage(snap.Language)
 	linesByID := make(map[string]config.LineConfig, len(snap.Lines))
 	for _, l := range snap.Lines {
 		linesByID[l.ID] = l
 	}
 
-	type pendingDispatch struct {
+	type pendingTGDispatch struct {
 		targets []config.TelegramConfig
 		msg     string
 	}
-	var pending []pendingDispatch
+	type pendingSMTPDispatch struct {
+		targets []config.SMTPConfig
+		subject string
+		body    string
+	}
+	var pendingTG []pendingTGDispatch
+	var pendingSMTP []pendingSMTPDispatch
+
 	d.alertMu.Lock()
 	if d.ctx != nil && d.ctx.Err() != nil {
 		d.alertMu.Unlock()
@@ -453,42 +537,70 @@ func (d *Dispatcher) CheckPendingAlerts() {
 	}
 	now := d.now()
 	inGrace := d.inStartupGraceLocked(now)
-	repeatInterval := time.Duration(tg.AlertRepeatIntervalSec) * time.Second
+	tgRepeatInterval := time.Duration(tg.AlertRepeatIntervalSec) * time.Second
+	smtpRepeatInterval := time.Duration(smtpCfg.AlertRepeatIntervalSec) * time.Second
+
 	for id, ls := range d.lineAlerts {
 		lineCfg, ok := linesByID[id]
 		if !ok {
 			delete(d.lineAlerts, id)
 			continue
 		}
-		var targets []config.TelegramConfig
+		if !ls.incidentActive || inGrace {
+			continue
+		}
 		if tg.Enabled && tg.DisconnectAlert {
-			targets = config.ResolveLineTelegramTargets(tg, lineCfg.Notifications.Telegram, lineCfg.Notifications.Telegram.AlertMode)
+			tgTargets := config.ResolveLineTelegramTargets(tg, lineCfg.Notifications.Telegram, lineCfg.Notifications.Telegram.AlertMode)
+			if len(tgTargets) > 0 {
+				if !ls.telegramAlert.alertSent {
+					ls.telegramAlert.alertSent = true
+					ls.telegramAlert.lastAlertAt = now
+					pendingTG = append(pendingTG, pendingTGDispatch{
+						targets: tgTargets,
+						msg:     formatAlertMessage("alert", lang, ls, 0),
+					})
+				} else if tg.AlertRepeatIntervalSec > 0 && now.Sub(ls.telegramAlert.lastAlertAt) >= tgRepeatInterval {
+					downtime := max(time.Duration(0), now.Sub(ls.incidentStartedAt))
+					ls.telegramAlert.lastAlertAt = now
+					pendingTG = append(pendingTG, pendingTGDispatch{
+						targets: tgTargets,
+						msg:     formatAlertMessage("repeat", lang, ls, downtime),
+					})
+				}
+			}
 		}
-		if !ls.incidentActive || len(targets) == 0 || inGrace {
-			continue
-		}
-		if !ls.alertSent {
-			ls.alertSent = true
-			ls.lastAlertAt = now
-			pending = append(pending, pendingDispatch{
-				targets: targets,
-				msg:     formatAlertMessage("alert", lang, ls, 0),
-			})
-			continue
-		}
-		if tg.AlertRepeatIntervalSec > 0 && now.Sub(ls.lastAlertAt) >= repeatInterval {
-			downtime := max(time.Duration(0), now.Sub(ls.incidentStartedAt))
-			ls.lastAlertAt = now
-			pending = append(pending, pendingDispatch{
-				targets: targets,
-				msg:     formatAlertMessage("repeat", lang, ls, downtime),
-			})
+		if smtpCfg.Enabled && smtpCfg.DisconnectAlert {
+			smtpTargets := config.ResolveLineSMTPTargets(smtpCfg, lineCfg.Notifications.SMTP, lineCfg.Notifications.SMTP.AlertMode)
+			if len(smtpTargets) > 0 {
+				if !ls.smtpAlert.alertSent {
+					ls.smtpAlert.alertSent = true
+					ls.smtpAlert.lastAlertAt = now
+					subj, body := formatAlertEmail("alert", lang, ls, 0)
+					pendingSMTP = append(pendingSMTP, pendingSMTPDispatch{
+						targets: smtpTargets,
+						subject: subj,
+						body:    body,
+					})
+				} else if smtpCfg.AlertRepeatIntervalSec > 0 && now.Sub(ls.smtpAlert.lastAlertAt) >= smtpRepeatInterval {
+					downtime := max(time.Duration(0), now.Sub(ls.incidentStartedAt))
+					ls.smtpAlert.lastAlertAt = now
+					subj, body := formatAlertEmail("repeat", lang, ls, downtime)
+					pendingSMTP = append(pendingSMTP, pendingSMTPDispatch{
+						targets: smtpTargets,
+						subject: subj,
+						body:    body,
+					})
+				}
+			}
 		}
 	}
 	d.alertMu.Unlock()
 
-	for _, item := range pending {
+	for _, item := range pendingTG {
 		d.dispatchHTMLTargets(item.targets, item.msg)
+	}
+	for _, item := range pendingSMTP {
+		d.dispatchSMTPTargets(item.targets, item.subject, item.body)
 	}
 }
 
@@ -600,24 +712,30 @@ func formatAPISMSFailureMessage(lang string, info APISMSFailureAlert) string {
 	return b.String()
 }
 
-// NotifyAPISMSFailure sends a Telegram alert when an external SMS API request authenticated
-// with a valid Bearer token fails, reusing the Telegram disconnect_alert toggle.
+// NotifyAPISMSFailure sends Telegram/SMTP alerts when an external SMS API request authenticated
+// with a valid Bearer token fails, reusing each channel's disconnect_alert master switch.
 func (d *Dispatcher) NotifyAPISMSFailure(info APISMSFailureAlert) {
 	if d == nil || d.cfgMgr == nil {
 		return
 	}
 	snap := d.cfgMgr.Snapshot()
-	tg := snap.Notifications.Telegram
-	if !tg.Enabled || !tg.DisconnectAlert {
-		return
+	var tgTargets []config.TelegramConfig
+	if snap.Notifications.Telegram.Enabled && snap.Notifications.Telegram.DisconnectAlert {
+		if info.Line != nil {
+			tgTargets = resolveLineAlertTargets(snap, info.Line.ID, info.Line)
+		} else {
+			tgTargets = resolveGlobalTelegramAlertTarget(snap.Notifications.Telegram)
+		}
 	}
-	var targets []config.TelegramConfig
-	if info.Line != nil {
-		targets = resolveLineAlertTargets(snap, info.Line.ID, info.Line)
-	} else {
-		targets = resolveGlobalTelegramAlertTarget(tg)
+	var smtpTargets []config.SMTPConfig
+	if snap.Notifications.SMTP.Enabled && snap.Notifications.SMTP.DisconnectAlert {
+		if info.Line != nil {
+			smtpTargets = resolveLineSMTPAlertTargets(snap, info.Line.ID, info.Line)
+		} else {
+			smtpTargets = resolveGlobalSMTPAlertTarget(snap.Notifications.SMTP)
+		}
 	}
-	if len(targets) == 0 {
+	if len(tgTargets) == 0 && len(smtpTargets) == 0 {
 		return
 	}
 	lang := config.NormalizeLanguage(snap.Language)
@@ -629,7 +747,13 @@ func (d *Dispatcher) NotifyAPISMSFailure(info APISMSFailureAlert) {
 		return
 	}
 
-	d.dispatchHTMLTargets(targets, formatAPISMSFailureMessage(lang, info))
+	if len(tgTargets) > 0 {
+		d.dispatchHTMLTargets(tgTargets, formatAPISMSFailureMessage(lang, info))
+	}
+	if len(smtpTargets) > 0 {
+		subject, body := formatAPISMSFailureEmail(lang, info)
+		d.dispatchSMTPTargets(smtpTargets, subject, body)
+	}
 }
 
 func (d *Dispatcher) NotifyIncomingSMS(line config.LineConfig, sender, body string) {
@@ -638,7 +762,9 @@ func (d *Dispatcher) NotifyIncomingSMS(line config.LineConfig, sender, body stri
 			line = fresh
 		}
 	}
-	nc := d.cfgMgr.Snapshot().Notifications
+	snap := d.cfgMgr.Snapshot()
+	nc := snap.Notifications
+	lang := config.NormalizeLanguage(snap.Language)
 	if nc.Webhook.Enabled && nc.Webhook.IncomingSMS && nc.Webhook.URL != "" {
 		go d.postWebhook(nc.Webhook.URL, nc.Webhook.Secret, map[string]any{
 			"event":   "incoming_sms",
@@ -664,6 +790,13 @@ func (d *Dispatcher) NotifyIncomingSMS(line config.LineConfig, sender, body stri
 			}
 		}
 	}
+	if nc.SMTP.Enabled && nc.SMTP.IncomingSMS {
+		targets := config.ResolveLineSMTPTargets(nc.SMTP, line.Notifications.SMTP, line.Notifications.SMTP.PushMode)
+		if len(targets) > 0 {
+			subject, emailBody := formatIncomingSMSEmail(lang, line, sender, body)
+			d.dispatchSMTPTargets(targets, subject, emailBody)
+		}
+	}
 }
 
 func (d *Dispatcher) NotifyIncomingCall(line config.LineConfig, caller string) {
@@ -672,7 +805,9 @@ func (d *Dispatcher) NotifyIncomingCall(line config.LineConfig, caller string) {
 			line = fresh
 		}
 	}
-	nc := d.cfgMgr.Snapshot().Notifications
+	snap := d.cfgMgr.Snapshot()
+	nc := snap.Notifications
+	lang := config.NormalizeLanguage(snap.Language)
 	if nc.Webhook.Enabled && nc.Webhook.IncomingCall && nc.Webhook.URL != "" {
 		go d.postWebhook(nc.Webhook.URL, nc.Webhook.Secret, map[string]any{
 			"event":   "incoming_call",
@@ -695,6 +830,13 @@ func (d *Dispatcher) NotifyIncomingCall(line config.LineConfig, caller string) {
 			for _, target := range targets {
 				go d.postTelegram(target, text)
 			}
+		}
+	}
+	if nc.SMTP.Enabled && nc.SMTP.IncomingCall {
+		targets := config.ResolveLineSMTPTargets(nc.SMTP, line.Notifications.SMTP, line.Notifications.SMTP.PushMode)
+		if len(targets) > 0 {
+			subject, emailBody := formatIncomingCallEmail(lang, line, caller)
+			d.dispatchSMTPTargets(targets, subject, emailBody)
 		}
 	}
 }

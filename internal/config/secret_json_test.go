@@ -22,6 +22,11 @@ func TestSensitiveConfigFieldsAreMaskedInJSON(t *testing.T) {
 					BotToken:  "line-telegram-token-2026",
 					ChatID:    "54321",
 				},
+				SMTP: LineSMTPConfig{
+					PushMode:  NotifyTargetCustom,
+					AlertMode: NotifyTargetBoth,
+					To:        "line@example.com",
+				},
 			},
 		},
 		Notifications: NotificationsConfig{
@@ -40,13 +45,38 @@ func TestSensitiveConfigFieldsAreMaskedInJSON(t *testing.T) {
 				DisconnectAlert:        true,
 				AlertRepeatIntervalSec: 1800,
 			},
+			SMTP: SMTPConfig{
+				Enabled:    true,
+				Host:       "smtp.example.com",
+				Port:       465,
+				Encryption: SMTPEncryptionTLS,
+				Username:   "smtpuser@example.com",
+				Password:   "smtp-secret-2026",
+				From:       "VoWiFiGW <smtpuser@example.com>",
+				To:         "alerts@example.com",
+				Proxy: SOCKS5Config{
+					Enabled:  true,
+					Address:  "127.0.0.1:1080",
+					Username: "smtpproxy",
+					Password: "smtp-proxy-secret-2026",
+				},
+				DisconnectAlert:        true,
+				AlertRepeatIntervalSec: 1800,
+			},
 		},
 	}
 	raw, err := json.Marshal(wire)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{"webrtc-secret-2026", "telegram-token-2026", "line-telegram-token-2026", "telegram-proxy-secret-2026"} {
+	for _, secret := range []string{
+		"webrtc-secret-2026",
+		"telegram-token-2026",
+		"line-telegram-token-2026",
+		"telegram-proxy-secret-2026",
+		"smtp-secret-2026",
+		"smtp-proxy-secret-2026",
+	} {
 		if strings.Contains(string(raw), secret) {
 			t.Fatalf("JSON leaked %q: %s", secret, raw)
 		}
@@ -58,11 +88,13 @@ func TestSensitiveConfigFieldsAreMaskedInJSON(t *testing.T) {
 			WebRTC        map[string]any   `json:"webrtc"`
 			Notifications struct {
 				Telegram map[string]any `json:"telegram"`
+				SMTP     map[string]any `json:"smtp"`
 			} `json:"notifications"`
 		} `json:"line"`
 		Notifications struct {
 			Webhook  map[string]any `json:"webhook"`
 			Telegram map[string]any `json:"telegram"`
+			SMTP     map[string]any `json:"smtp"`
 		} `json:"notifications"`
 	}
 	if err := json.Unmarshal(raw, &decoded); err != nil {
@@ -124,5 +156,26 @@ func TestSensitiveConfigFieldsAreMaskedInJSON(t *testing.T) {
 	}
 	if tgProxy["has_password"] != true {
 		t.Fatal("telegram proxy response lacks has_password=true")
+	}
+	if _, exists := decoded.Notifications.SMTP["password"]; exists {
+		t.Fatal("smtp response includes password field")
+	}
+	if decoded.Notifications.SMTP["has_password"] != true {
+		t.Fatal("smtp response lacks has_password=true")
+	}
+	smtpProxy, ok := decoded.Notifications.SMTP["proxy"].(map[string]any)
+	if !ok {
+		t.Fatalf("smtp proxy missing from response: %#v", decoded.Notifications.SMTP)
+	}
+	if _, exists := smtpProxy["password"]; exists {
+		t.Fatal("smtp proxy response includes password field")
+	}
+	if smtpProxy["has_password"] != true {
+		t.Fatal("smtp proxy response lacks has_password=true")
+	}
+	if decoded.Line.Notifications.SMTP["push_mode"] != NotifyTargetCustom ||
+		decoded.Line.Notifications.SMTP["alert_mode"] != NotifyTargetBoth ||
+		decoded.Line.Notifications.SMTP["to"] != "line@example.com" {
+		t.Fatalf("unexpected line smtp response fields: %#v", decoded.Line.Notifications.SMTP)
 	}
 }

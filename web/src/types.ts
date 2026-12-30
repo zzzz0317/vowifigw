@@ -32,8 +32,15 @@ export interface LineTelegramConfig {
   chat_id?: string;
 }
 
+export interface LineSMTPConfig {
+  push_mode?: NotifyTargetMode;
+  alert_mode?: NotifyTargetMode;
+  to?: string;
+}
+
 export interface LineNotificationsConfig {
   telegram?: LineTelegramConfig;
+  smtp?: LineSMTPConfig;
 }
 
 export interface GlobalTelegramSummary {
@@ -41,6 +48,19 @@ export interface GlobalTelegramSummary {
   has_token: boolean;
   chat_id: string;
   disconnect_alert: boolean;
+}
+
+export interface GlobalSMTPSummary {
+  enabled: boolean;
+  host: string;
+  to: string;
+  disconnect_alert: boolean;
+}
+
+export interface SMTPTestResult {
+  ok: boolean;
+  message?: string;
+  error?: string;
 }
 
 export interface SOCKS5Config {

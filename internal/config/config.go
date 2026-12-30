@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/mail"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -23,6 +24,22 @@ var ErrInvalidSIPAccount = errors.New("config: invalid SIP account")
 
 // ErrInvalidLineIdentity marks a SIM line configuration missing required ICCID or IMSI identity.
 var ErrInvalidLineIdentity = errors.New("config: invalid SIM line identity")
+
+// ErrInvalidSMTPRecipient marks a per-line or global SMTP recipient list that cannot be parsed.
+var ErrInvalidSMTPRecipient = errors.New("config: invalid SMTP recipient")
+
+// ErrInvalidSMTPConfig marks an invalid global SMTP configuration.
+var ErrInvalidSMTPConfig = errors.New("config: invalid SMTP configuration")
+
+// DefaultSMTPPort is the default SMTP submission port (STARTTLS).
+const DefaultSMTPPort = 587
+
+// Supported SMTP transport encryption modes.
+const (
+	SMTPEncryptionStartTLS = "starttls"
+	SMTPEncryptionTLS      = "tls"
+	SMTPEncryptionNone     = "none"
+)
 
 // DefaultTelegramAPIURL is the public Telegram Bot API base URL.
 const DefaultTelegramAPIURL = "https://api.telegram.org"
@@ -156,6 +173,7 @@ type NotificationsConfig struct {
 	SMSAPI   SMSAPIConfig   `yaml:"sms_api" json:"sms_api"`
 	RSS      RSSConfig      `yaml:"rss" json:"rss"`
 	Telegram TelegramConfig `yaml:"telegram" json:"telegram"`
+	SMTP     SMTPConfig     `yaml:"smtp" json:"smtp"`
 }
 
 type SMSAPIConfig struct {
@@ -242,6 +260,63 @@ func (t TelegramConfig) MarshalJSON() ([]byte, error) {
 	})
 }
 
+type SMTPConfig struct {
+	Enabled                bool         `yaml:"enabled" json:"enabled"`
+	Host                   string       `yaml:"host" json:"host"`
+	Port                   int          `yaml:"port" json:"port"`
+	Encryption             string       `yaml:"encryption" json:"encryption"`
+	Username               string       `yaml:"username,omitempty" json:"username"`
+	Password               string       `yaml:"password,omitempty" json:"password"`
+	HasPassword            bool         `yaml:"-" json:"has_password"`
+	ClearPassword          bool         `yaml:"-" json:"clear_password"`
+	From                   string       `yaml:"from" json:"from"`
+	To                     string       `yaml:"to" json:"to"`
+	Proxy                  SOCKS5Config `yaml:"proxy,omitempty" json:"proxy"`
+	IncomingSMS            bool         `yaml:"incoming_sms" json:"incoming_sms"`
+	IncomingCall           bool         `yaml:"incoming_call" json:"incoming_call"`
+	DisconnectAlert        bool         `yaml:"disconnect_alert" json:"disconnect_alert"`
+	AlertRepeatIntervalSec int          `yaml:"alert_repeat_interval_sec" json:"alert_repeat_interval_sec"`
+}
+
+// MarshalJSON keeps the SMTP password and proxy password write-only in API responses.
+func (s SMTPConfig) MarshalJSON() ([]byte, error) {
+	proxy := s.Proxy
+	proxy.HasPassword = proxy.HasPassword || proxy.Password != ""
+	port := s.Port
+	if port < 1 || port > 65535 {
+		port = DefaultSMTPPort
+	}
+	return json.Marshal(struct {
+		Enabled                bool         `json:"enabled"`
+		Host                   string       `json:"host"`
+		Port                   int          `json:"port"`
+		Encryption             string       `json:"encryption"`
+		Username               string       `json:"username"`
+		HasPassword            bool         `json:"has_password"`
+		From                   string       `json:"from"`
+		To                     string       `json:"to"`
+		Proxy                  SOCKS5Config `json:"proxy"`
+		IncomingSMS            bool         `json:"incoming_sms"`
+		IncomingCall           bool         `json:"incoming_call"`
+		DisconnectAlert        bool         `json:"disconnect_alert"`
+		AlertRepeatIntervalSec int          `json:"alert_repeat_interval_sec"`
+	}{
+		Enabled:                s.Enabled,
+		Host:                   s.Host,
+		Port:                   port,
+		Encryption:             NormalizeSMTPEncryption(s.Encryption),
+		Username:               s.Username,
+		HasPassword:            s.HasPassword || s.Password != "",
+		From:                   s.From,
+		To:                     s.To,
+		Proxy:                  proxy,
+		IncomingSMS:            s.IncomingSMS,
+		IncomingCall:           s.IncomingCall,
+		DisconnectAlert:        s.DisconnectAlert,
+		AlertRepeatIntervalSec: s.AlertRepeatIntervalSec,
+	})
+}
+
 type LoggingConfig struct {
 	Level          string `yaml:"level" json:"level"`
 	RingBufferSize int    `yaml:"ring_buffer_size" json:"ring_buffer_size"`
@@ -251,6 +326,26 @@ type LoggingConfig struct {
 
 type LineNotificationsConfig struct {
 	Telegram LineTelegramConfig `yaml:"telegram,omitempty" json:"telegram"`
+	SMTP     LineSMTPConfig     `yaml:"smtp,omitempty" json:"smtp"`
+}
+
+type LineSMTPConfig struct {
+	PushMode  string `yaml:"push_mode,omitempty" json:"push_mode"`
+	AlertMode string `yaml:"alert_mode,omitempty" json:"alert_mode"`
+	To        string `yaml:"to,omitempty" json:"to"`
+}
+
+// MarshalJSON normalizes per-line SMTP target modes in API responses.
+func (s LineSMTPConfig) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		PushMode  string `json:"push_mode"`
+		AlertMode string `json:"alert_mode"`
+		To        string `json:"to"`
+	}{
+		PushMode:  NormalizeNotifyTargetMode(s.PushMode),
+		AlertMode: NormalizeNotifyTargetMode(s.AlertMode),
+		To:        strings.TrimSpace(s.To),
+	})
 }
 
 type LineTelegramConfig struct {
@@ -432,6 +527,15 @@ func Default() Config {
 				DisconnectAlert:        true,
 				AlertRepeatIntervalSec: DefaultTelegramAlertRepeatSec,
 			},
+			SMTP: SMTPConfig{
+				Port:                   DefaultSMTPPort,
+				Encryption:             SMTPEncryptionStartTLS,
+				Proxy:                  SOCKS5Config{IPFamily: "prefer_ipv4"},
+				IncomingSMS:            true,
+				IncomingCall:           true,
+				DisconnectAlert:        true,
+				AlertRepeatIntervalSec: DefaultTelegramAlertRepeatSec,
+			},
 		},
 		Logging: LoggingConfig{
 			Level:          "info",
@@ -581,6 +685,7 @@ func normalizeConfig(c *Config) {
 	c.Notifications.SMSAPI.Token = strings.TrimSpace(c.Notifications.SMSAPI.Token)
 	c.Notifications.RSS.Token = strings.TrimSpace(c.Notifications.RSS.Token)
 	normalizeTelegramConfig(&c.Notifications.Telegram)
+	normalizeSMTPConfig(&c.Notifications.SMTP)
 	c.SIP.DefaultUserAgent = strings.TrimSpace(c.SIP.DefaultUserAgent)
 	if c.SIP.DefaultUserAgent == "" {
 		c.SIP.DefaultUserAgent = DefaultSIPUserAgent
@@ -675,6 +780,264 @@ func normalizeTelegramConfig(t *TelegramConfig) {
 		t.AlertRepeatIntervalSec = DefaultTelegramAlertRepeatSec
 	}
 	NormalizeSOCKS5(&t.Proxy)
+}
+
+// NormalizeSMTPEncryption canonicalizes an SMTP transport encryption setting.
+// Empty or unknown values default to SMTPEncryptionStartTLS.
+func NormalizeSMTPEncryption(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case SMTPEncryptionTLS, "ssl", "smtps", "implicit_tls":
+		return SMTPEncryptionTLS
+	case SMTPEncryptionNone, "plain":
+		return SMTPEncryptionNone
+	case SMTPEncryptionStartTLS, "":
+		return SMTPEncryptionStartTLS
+	default:
+		return SMTPEncryptionStartTLS
+	}
+}
+
+// IsSupportedSMTPEncryption reports whether raw names a supported SMTP encryption mode.
+func IsSupportedSMTPEncryption(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", SMTPEncryptionStartTLS, SMTPEncryptionTLS, "ssl", "smtps", "implicit_tls", SMTPEncryptionNone, "plain":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateSMTPHost accepts an empty host (checked against Enabled at save time)
+// or a valid hostname / IPv4 / IPv6 literal without port, scheme, userinfo, or whitespace.
+func ValidateSMTPHost(host string) error {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return nil
+	}
+	for _, r := range host {
+		if r <= 0x20 || r == 0x7f || r == '/' || r == '@' {
+			return fmt.Errorf("smtp host cannot contain whitespace, control characters, '/', or '@'")
+		}
+	}
+	hasLeft := strings.HasPrefix(host, "[")
+	hasRight := strings.HasSuffix(host, "]")
+	if hasLeft != hasRight {
+		return fmt.Errorf("smtp host has unmatched brackets")
+	}
+	unbracketed := strings.Trim(host, "[]")
+	if unbracketed == "" {
+		return fmt.Errorf("smtp host cannot be empty")
+	}
+	if net.ParseIP(unbracketed) != nil {
+		return nil
+	}
+	if strings.ContainsAny(host, ":[]") {
+		return fmt.Errorf("smtp host must not include a port or invalid IPv6 literal")
+	}
+	return nil
+}
+
+func validateEmailAddr(addr string) error {
+	if addr == "" {
+		return fmt.Errorf("email address cannot be empty")
+	}
+	for _, r := range addr {
+		if r <= 0x20 || r == 0x7f {
+			return fmt.Errorf("email address cannot contain whitespace or control characters")
+		}
+	}
+	parts := strings.Split(addr, "@")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return fmt.Errorf("invalid email address %q", addr)
+	}
+	return nil
+}
+
+// ParseSMTPFrom parses the sender address (display name allowed), falling back
+// to fallbackUsername when from is empty.
+func ParseSMTPFrom(from, fallbackUsername string) (*mail.Address, error) {
+	raw := strings.TrimSpace(from)
+	if raw == "" {
+		raw = strings.TrimSpace(fallbackUsername)
+	}
+	if raw == "" {
+		return nil, fmt.Errorf("smtp sender address is empty")
+	}
+	if strings.ContainsAny(raw, "\r\n") {
+		return nil, fmt.Errorf("smtp sender address cannot contain newlines")
+	}
+	addr, err := mail.ParseAddress(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid smtp sender address: %w", err)
+	}
+	if err := validateEmailAddr(addr.Address); err != nil {
+		return nil, fmt.Errorf("invalid smtp sender address: %w", err)
+	}
+	return addr, nil
+}
+
+// ValidateSMTPFromField accepts an empty From value (allowed when falling back
+// to Username or while SMTP is disabled) or a valid single email address.
+func ValidateSMTPFromField(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	_, err := ParseSMTPFrom(raw, "")
+	return err
+}
+
+func replaceSemicolonsOutsideQuotes(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inQuotes := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if escaped {
+			b.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if ch == '\\' && inQuotes {
+			b.WriteByte(ch)
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			inQuotes = !inQuotes
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == ';' && !inQuotes {
+			b.WriteByte(',')
+			continue
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
+}
+
+// ParseSMTPRecipients parses a comma- or semicolon-separated list of email
+// addresses, validates each entry, and deduplicates case-insensitively on address.
+func ParseSMTPRecipients(raw string) ([]mail.Address, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	if strings.ContainsAny(raw, "\r\n") {
+		return nil, fmt.Errorf("smtp recipient list cannot contain newlines")
+	}
+	parsed, err := mail.ParseAddressList(raw)
+	if err != nil && strings.Contains(raw, ";") {
+		parsed, err = mail.ParseAddressList(replaceSemicolonsOutsideQuotes(raw))
+	}
+	if err != nil {
+		return nil, fmt.Errorf("invalid smtp recipient list: %w", err)
+	}
+	seen := make(map[string]struct{}, len(parsed))
+	out := make([]mail.Address, 0, len(parsed))
+	for _, p := range parsed {
+		if p == nil {
+			continue
+		}
+		if err := validateEmailAddr(p.Address); err != nil {
+			return nil, err
+		}
+		key := strings.ToLower(p.Address)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, *p)
+	}
+	return out, nil
+}
+
+func normalizeSMTPConfig(s *SMTPConfig) {
+	s.Host = strings.TrimSpace(s.Host)
+	if s.Port < 1 || s.Port > 65535 {
+		s.Port = DefaultSMTPPort
+	}
+	s.Encryption = NormalizeSMTPEncryption(s.Encryption)
+	s.Username = strings.TrimSpace(s.Username)
+	s.From = strings.TrimSpace(s.From)
+	s.To = strings.TrimSpace(s.To)
+	if s.AlertRepeatIntervalSec < 0 {
+		s.AlertRepeatIntervalSec = DefaultTelegramAlertRepeatSec
+	}
+	NormalizeSOCKS5(&s.Proxy)
+	s.HasPassword = s.Password != ""
+}
+
+// ResolveLineSMTPTargets resolves the effective SMTP delivery targets for a line
+// under the specified target mode ("global" | "custom" | "both" | "off").
+// In "both" mode, global and per-line custom recipients are emitted as separate
+// SMTPConfig entries (avoiding To-header leakage between targets), while any
+// recipient already covered by the global target is deduplicated case-insensitively.
+func ResolveLineSMTPTargets(global SMTPConfig, line LineSMTPConfig, mode string) []SMTPConfig {
+	if !global.Enabled {
+		return nil
+	}
+	normMode := NormalizeNotifyTargetMode(mode)
+	if normMode == NotifyTargetOff {
+		return nil
+	}
+	host := strings.TrimSpace(global.Host)
+	if host == "" || ValidateSMTPHost(host) != nil {
+		return nil
+	}
+	if _, err := ParseSMTPFrom(global.From, global.Username); err != nil {
+		return nil
+	}
+
+	port := global.Port
+	if port < 1 || port > 65535 {
+		port = DefaultSMTPPort
+	}
+	enc := NormalizeSMTPEncryption(global.Encryption)
+
+	makeTarget := func(addrs []mail.Address) SMTPConfig {
+		parts := make([]string, len(addrs))
+		for i, a := range addrs {
+			parts[i] = a.String()
+		}
+		t := global
+		t.Host = host
+		t.Port = port
+		t.Encryption = enc
+		t.To = strings.Join(parts, ", ")
+		t.HasPassword = global.Password != ""
+		t.ClearPassword = false
+		return t
+	}
+
+	seen := make(map[string]struct{})
+	var targets []SMTPConfig
+	if normMode == NotifyTargetGlobal || normMode == NotifyTargetBoth {
+		if gAddrs, err := ParseSMTPRecipients(global.To); err == nil && len(gAddrs) > 0 {
+			for _, a := range gAddrs {
+				seen[strings.ToLower(a.Address)] = struct{}{}
+			}
+			targets = append(targets, makeTarget(gAddrs))
+		}
+	}
+	if normMode == NotifyTargetCustom || normMode == NotifyTargetBoth {
+		if lAddrs, err := ParseSMTPRecipients(line.To); err == nil && len(lAddrs) > 0 {
+			filtered := make([]mail.Address, 0, len(lAddrs))
+			for _, a := range lAddrs {
+				key := strings.ToLower(a.Address)
+				if _, dup := seen[key]; dup {
+					continue
+				}
+				seen[key] = struct{}{}
+				filtered = append(filtered, a)
+			}
+			if len(filtered) > 0 {
+				targets = append(targets, makeTarget(filtered))
+			}
+		}
+	}
+	return targets
 }
 
 // ResolveLineTelegramTargets resolves the effective Telegram delivery targets
@@ -789,6 +1152,9 @@ func NormalizeLine(l *LineConfig) {
 	l.Notifications.Telegram.BotToken = strings.TrimSpace(l.Notifications.Telegram.BotToken)
 	l.Notifications.Telegram.ChatID = strings.TrimSpace(l.Notifications.Telegram.ChatID)
 	l.Notifications.Telegram.HasToken = l.Notifications.Telegram.BotToken != ""
+	l.Notifications.SMTP.PushMode = NormalizeNotifyTargetMode(l.Notifications.SMTP.PushMode)
+	l.Notifications.SMTP.AlertMode = NormalizeNotifyTargetMode(l.Notifications.SMTP.AlertMode)
+	l.Notifications.SMTP.To = strings.TrimSpace(l.Notifications.SMTP.To)
 	l.UserAgent = strings.TrimSpace(l.UserAgent)
 	l.IMEI = DigitsOnly(l.IMEI)
 	rawSV := DigitsOnly(l.IMEISV)
@@ -984,6 +1350,8 @@ func (m *Manager) Snapshot() Config {
 	cp.Notifications.Webhook.HasSecret = m.cfg.Notifications.Webhook.Secret != ""
 	cp.Notifications.Telegram.HasToken = m.cfg.Notifications.Telegram.BotToken != ""
 	cp.Notifications.Telegram.Proxy.HasPassword = m.cfg.Notifications.Telegram.Proxy.Password != ""
+	cp.Notifications.SMTP.HasPassword = m.cfg.Notifications.SMTP.Password != ""
+	cp.Notifications.SMTP.Proxy.HasPassword = m.cfg.Notifications.SMTP.Proxy.Password != ""
 	cp.Lines = make([]LineConfig, len(m.cfg.Lines))
 	for i, l := range m.cfg.Lines {
 		l.HasPIN = l.PIN != ""
@@ -1012,6 +1380,10 @@ func (m *Manager) UpsertLine(line LineConfig) (LineConfig, error) {
 	line.IMSI = strings.TrimSpace(line.IMSI)
 	if err := ValidateLineIdentity(line); err != nil {
 		return LineConfig{}, err
+	}
+	line.Notifications.SMTP.To = strings.TrimSpace(line.Notifications.SMTP.To)
+	if _, err := ParseSMTPRecipients(line.Notifications.SMTP.To); err != nil {
+		return LineConfig{}, fmt.Errorf("%w: %v", ErrInvalidSMTPRecipient, err)
 	}
 
 	for i := range line.SIPAccounts {

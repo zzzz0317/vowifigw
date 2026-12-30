@@ -100,7 +100,7 @@ notifications:
     bot_token: ""
     chat_id: ""
     api_url: "https://api.telegram.org" # Telegram Bot API base URL (self-hosted Bot API servers supported)
-    proxy:                             # Independent Telegram SOCKS5 proxy; unrelated to epdg.socks5
+    proxy:                             # Optional SOCKS5 proxy for Telegram Bot API requests
       enabled: false
       address: ""
       username: ""
@@ -111,6 +111,27 @@ notifications:
     alert_repeat_interval_sec: 1800    # Repeat reminder interval in seconds while still offline (0 = once only)
     # Individual lines can override Telegram push/alert destinations via:
     #   lines[].notifications.telegram: { push_mode, alert_mode, bot_token, chat_id }
+    # where push_mode/alert_mode is one of: "global" (default) | "custom" | "both" | "off".
+  smtp:
+    enabled: false
+    host: ""                           # e.g. "smtp.example.com" (hostname or IP without port)
+    port: 587                          # 587 (STARTTLS), 465 (TLS/SSL), or 25 (none)
+    encryption: "starttls"             # "starttls" | "tls" | "none"
+    username: ""
+    password: ""
+    from: ""                           # e.g. "VoWiFiGW <noreply@example.com>" (empty falls back to username)
+    to: ""                             # Global default recipient(s), comma- or semicolon-separated
+    proxy:                             # Optional SOCKS5 proxy for SMTP mail server connections
+      enabled: false
+      address: ""
+      username: ""
+      password: ""
+    incoming_sms: true
+    incoming_call: true
+    disconnect_alert: true             # Master switch for SMTP alerts across all lines (unplug, disconnect/fault, recovery, API SMS failures)
+    alert_repeat_interval_sec: 1800    # Repeat reminder interval in seconds while still offline (0 = once only)
+    # Individual lines can override SMTP push/alert recipients via:
+    #   lines[].notifications.smtp: { push_mode, alert_mode, to }
     # where push_mode/alert_mode is one of: "global" (default) | "custom" | "both" | "off".
 
 logging:

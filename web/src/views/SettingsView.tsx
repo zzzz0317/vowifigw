@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, Bot, Check, CheckCircle2, Copy, Globe, KeyRound, Loader2, RefreshCw, Rss, Save, Send, Settings as SettingsIcon, Webhook, XCircle } from 'lucide-react';
+import { Bell, Bot, Check, CheckCircle2, Copy, Globe, KeyRound, Loader2, Mail, RefreshCw, Rss, Save, Send, Settings as SettingsIcon, Webhook, XCircle } from 'lucide-react';
 import { apiFetch, useGatewayStore } from '../store/useGatewayStore';
-import type { ProxyTestResult, SOCKS5Config } from '../types';
+import type { ProxyTestResult, SMTPTestResult, SOCKS5Config } from '../types';
 import { DEFAULT_SIP_USER_AGENT, DEVICE_PROFILE_PRESETS } from '../utils/deviceProfile';
 import { generateRandomRSSToken } from '../utils/secureRandom';
 import { CredentialsModal } from './CredentialsModal';
@@ -183,6 +183,44 @@ const normalizeSettingsPayload = (next: any) => {
     ...DEFAULT_SOCKS5,
     ...(next.notifications.telegram.proxy || {}),
   };
+  next.notifications.smtp = {
+    enabled: false,
+    host: '',
+    port: 587,
+    encryption: 'starttls',
+    username: '',
+    has_password: false,
+    from: '',
+    to: '',
+    disconnect_alert: true,
+    alert_repeat_interval_sec: 1800,
+    ...(next.notifications.smtp || {}),
+  };
+  if (
+    typeof next.notifications.smtp.port !== 'number' ||
+    !Number.isInteger(next.notifications.smtp.port) ||
+    next.notifications.smtp.port < 1 ||
+    next.notifications.smtp.port > 65535
+  ) {
+    next.notifications.smtp.port = 587;
+  }
+  if (!['starttls', 'tls', 'none'].includes(next.notifications.smtp.encryption)) {
+    next.notifications.smtp.encryption = 'starttls';
+  }
+  if (typeof next.notifications.smtp.disconnect_alert !== 'boolean') {
+    next.notifications.smtp.disconnect_alert = true;
+  }
+  if (
+    typeof next.notifications.smtp.alert_repeat_interval_sec !== 'number' ||
+    !Number.isFinite(next.notifications.smtp.alert_repeat_interval_sec) ||
+    next.notifications.smtp.alert_repeat_interval_sec < 0
+  ) {
+    next.notifications.smtp.alert_repeat_interval_sec = 1800;
+  }
+  next.notifications.smtp.proxy = {
+    ...DEFAULT_SOCKS5,
+    ...(next.notifications.smtp.proxy || {}),
+  };
   return next;
 };
 
@@ -206,6 +244,16 @@ export const SettingsView: React.FC = () => {
   const [clearTelegramProxyPassword, setClearTelegramProxyPassword] = useState(false);
   const [repeatIntervalInput, setRepeatIntervalInput] = useState('1800');
   const [telegramAlertErr, setTelegramAlertErr] = useState('');
+  const [smtpPassword, setSmtpPassword] = useState('');
+  const [clearSmtpPassword, setClearSmtpPassword] = useState(false);
+  const [smtpProxyPassword, setSmtpProxyPassword] = useState('');
+  const [clearSmtpProxyPassword, setClearSmtpProxyPassword] = useState(false);
+  const [smtpPortInput, setSmtpPortInput] = useState('587');
+  const [smtpRepeatIntervalInput, setSmtpRepeatIntervalInput] = useState('1800');
+  const [smtpPortErr, setSmtpPortErr] = useState('');
+  const [smtpAlertErr, setSmtpAlertErr] = useState('');
+  const [testingSMTP, setTestingSMTP] = useState(false);
+  const [smtpTestResult, setSmtpTestResult] = useState<SMTPTestResult | null>(null);
   const [savedRSS, setSavedRSS] = useState<{ enabled: boolean; token: string }>({ enabled: false, token: '' });
   const [rssErr, setRssErr] = useState('');
   const [rssCopied, setRssCopied] = useState(false);
@@ -220,6 +268,8 @@ export const SettingsView: React.FC = () => {
       const next = normalizeSettingsPayload(d.settings || {});
       setSettings(next);
       setRepeatIntervalInput(String(next.notifications.telegram.alert_repeat_interval_sec));
+      setSmtpPortInput(String(next.notifications.smtp.port));
+      setSmtpRepeatIntervalInput(String(next.notifications.smtp.alert_repeat_interval_sec));
       setSavedWebhook({
         enabled: !!next.notifications.webhook.enabled,
         url: String(next.notifications.webhook.url || '').trim(),
@@ -246,6 +296,11 @@ export const SettingsView: React.FC = () => {
   const tgProxy: SOCKS5Config = {
     ...DEFAULT_SOCKS5,
     ...(settings.notifications?.telegram?.proxy || {}),
+  };
+  const smtpCfg = settings.notifications.smtp || {};
+  const smtpProxy: SOCKS5Config = {
+    ...DEFAULT_SOCKS5,
+    ...(smtpCfg.proxy || {}),
   };
 
   const webhookCfg = settings.notifications.webhook || { enabled: false, url: '', secret: '' };
@@ -330,6 +385,73 @@ export const SettingsView: React.FC = () => {
     });
   };
 
+  const updateSMTP = (patch: Record<string, any>) => {
+    setSettings({
+      ...settings,
+      notifications: {
+        ...settings.notifications,
+        smtp: { ...smtpCfg, ...patch },
+      },
+    });
+  };
+
+  const updateSMTPProxy = (patch: Partial<SOCKS5Config>) => {
+    setSettings({
+      ...settings,
+      notifications: {
+        ...settings.notifications,
+        smtp: {
+          ...smtpCfg,
+          proxy: { ...smtpProxy, ...patch },
+        },
+      },
+    });
+  };
+
+  const handleTestSMTP = async () => {
+    const trimmedPort = smtpPortInput.trim();
+    const parsedPort = trimmedPort === '' ? 587 : Number(trimmedPort);
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      setSmtpPortErr(t('settings.smtpPortError'));
+      return;
+    }
+    setSmtpPortErr('');
+    if (!String(smtpCfg.to || '').trim()) {
+      setSmtpTestResult({
+        ok: false,
+        error: t('settings.smtpTestErrNoRecipient'),
+      });
+      return;
+    }
+    setTestingSMTP(true);
+    setSmtpTestResult(null);
+    try {
+      const res = await apiFetch<SMTPTestResult>('/api/smtp/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          host: smtpCfg.host || '',
+          port: parsedPort,
+          encryption: smtpCfg.encryption || 'starttls',
+          username: smtpCfg.username || '',
+          password: smtpPassword,
+          clear_password: clearSmtpPassword,
+          from: smtpCfg.from || '',
+          to: smtpCfg.to || '',
+          proxy: { ...smtpProxy, password: smtpProxyPassword },
+          clear_proxy_password: clearSmtpProxyPassword,
+        }),
+      });
+      setSmtpTestResult(res);
+    } catch (err: any) {
+      setSmtpTestResult({
+        ok: false,
+        error: err.message || t('settings.smtpTestFailed'),
+      });
+    } finally {
+      setTestingSMTP(false);
+    }
+  };
+
   const handleTestGlobalProxy = async () => {
     setTestingProxy(true);
     setProxyTestResult(null);
@@ -396,6 +518,20 @@ export const SettingsView: React.FC = () => {
       return;
     }
     setTelegramAlertErr('');
+    const trimmedSMTPPort = smtpPortInput.trim();
+    const parsedSMTPPort = trimmedSMTPPort === '' ? 587 : Number(trimmedSMTPPort);
+    if (!Number.isInteger(parsedSMTPPort) || parsedSMTPPort < 1 || parsedSMTPPort > 65535) {
+      setSmtpPortErr(t('settings.smtpPortError'));
+      return;
+    }
+    setSmtpPortErr('');
+    const trimmedSMTPRepeat = smtpRepeatIntervalInput.trim();
+    const parsedSMTPRepeatSec = trimmedSMTPRepeat === '' ? 1800 : Number(trimmedSMTPRepeat);
+    if (!Number.isInteger(parsedSMTPRepeatSec) || parsedSMTPRepeatSec < 0) {
+      setSmtpAlertErr(t('settings.telegramRepeatIntervalError'));
+      return;
+    }
+    setSmtpAlertErr('');
     const d = await apiFetch('/api/settings', {
       method: 'PUT',
       body: JSON.stringify({
@@ -440,6 +576,21 @@ export const SettingsView: React.FC = () => {
             clear_proxy_password: clearTelegramProxyPassword,
             proxy: { ...tgProxy, password: telegramProxyPassword },
           },
+          smtp: {
+            enabled: !!smtpCfg.enabled,
+            host: String(smtpCfg.host || '').trim(),
+            port: parsedSMTPPort,
+            encryption: smtpCfg.encryption || 'starttls',
+            username: String(smtpCfg.username || '').trim(),
+            password: smtpPassword,
+            clear_password: clearSmtpPassword,
+            from: String(smtpCfg.from || '').trim(),
+            to: String(smtpCfg.to || '').trim(),
+            disconnect_alert: !!smtpCfg.disconnect_alert,
+            alert_repeat_interval_sec: parsedSMTPRepeatSec,
+            clear_proxy_password: clearSmtpProxyPassword,
+            proxy: { ...smtpProxy, password: smtpProxyPassword },
+          },
         },
         logging: settings.logging,
       }),
@@ -447,6 +598,8 @@ export const SettingsView: React.FC = () => {
     const next = normalizeSettingsPayload(d.settings || {});
     setSettings(next);
     setRepeatIntervalInput(String(next.notifications.telegram.alert_repeat_interval_sec));
+    setSmtpPortInput(String(next.notifications.smtp.port));
+    setSmtpRepeatIntervalInput(String(next.notifications.smtp.alert_repeat_interval_sec));
     setSavedWebhook({
       enabled: !!next.notifications.webhook.enabled,
       url: String(next.notifications.webhook.url || '').trim(),
@@ -466,6 +619,10 @@ export const SettingsView: React.FC = () => {
     setClearBotToken(false);
     setTelegramProxyPassword('');
     setClearTelegramProxyPassword(false);
+    setSmtpPassword('');
+    setClearSmtpPassword(false);
+    setSmtpProxyPassword('');
+    setClearSmtpProxyPassword(false);
     useGatewayStore
       .getState()
       .setDefaultUserAgent(next.sip?.default_user_agent || DEFAULT_SIP_USER_AGENT);
@@ -475,6 +632,12 @@ export const SettingsView: React.FC = () => {
       has_token: Boolean(next.notifications.telegram.has_token),
       chat_id: String(next.notifications.telegram.chat_id || ''),
       disconnect_alert: Boolean(next.notifications.telegram.disconnect_alert),
+    });
+    useGatewayStore.getState().setGlobalSMTP({
+      enabled: Boolean(next.notifications.smtp.enabled),
+      host: String(next.notifications.smtp.host || ''),
+      to: String(next.notifications.smtp.to || ''),
+      disconnect_alert: Boolean(next.notifications.smtp.disconnect_alert),
     });
     const nextLanguage = normalizeLanguage(next.language);
     if (nextLanguage !== useGatewayStore.getState().language) {
@@ -1030,6 +1193,309 @@ export const SettingsView: React.FC = () => {
                 </div>
               </div>
             </div>
+          </section>
+
+          {/* SMTP email */}
+          <section className="rounded-xl border border-slate-800 bg-slate-950/40 p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-2.5 border-b border-slate-800/80">
+              <h4 className="text-xs font-semibold text-white flex items-center gap-2">
+                <Mail className="w-4 h-4 text-emerald-400" />
+                {t('settings.smtpSectionTitle')}
+              </h4>
+              <label className="inline-flex items-center gap-2 text-xs text-slate-200 font-medium shrink-0">
+                <input
+                  type="checkbox"
+                  checked={!!smtpCfg.enabled}
+                  onChange={(e) => updateSMTP({ enabled: e.target.checked })}
+                />
+                {t('settings.enableSMTP')}
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="sm:col-span-2">
+                <label className="text-slate-400 block mb-1" htmlFor="smtp-host-input">
+                  {t('settings.smtpHost')}
+                </label>
+                <input
+                  id="smtp-host-input"
+                  value={smtpCfg.host || ''}
+                  onChange={(e) => updateSMTP({ host: e.target.value })}
+                  placeholder="smtp.example.com"
+                  className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="text-slate-400 block mb-1" htmlFor="smtp-port-input">
+                  {t('settings.smtpPort')}
+                </label>
+                <input
+                  id="smtp-port-input"
+                  type="number"
+                  min={1}
+                  max={65535}
+                  step={1}
+                  value={smtpPortInput}
+                  onChange={(e) => {
+                    setSmtpPortInput(e.target.value);
+                    if (smtpPortErr) setSmtpPortErr('');
+                  }}
+                  className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
+                />
+                {smtpPortErr && (
+                  <p className="text-[11px] text-rose-400 mt-1">{smtpPortErr}</p>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="text-slate-400 block mb-1" htmlFor="smtp-encryption-select">
+                  {t('settings.smtpEncryption')}
+                </label>
+                <select
+                  id="smtp-encryption-select"
+                  value={smtpCfg.encryption || 'starttls'}
+                  onChange={(e) => {
+                    const nextEnc = e.target.value;
+                    updateSMTP({ encryption: nextEnc });
+                    if (nextEnc === 'tls' && smtpPortInput.trim() === '587') {
+                      setSmtpPortInput('465');
+                    } else if (nextEnc === 'starttls' && smtpPortInput.trim() === '465') {
+                      setSmtpPortInput('587');
+                    }
+                  }}
+                  className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-slate-100"
+                >
+                  <option value="starttls">{t('settings.smtpEncStartTLS')}</option>
+                  <option value="tls">{t('settings.smtpEncTLS')}</option>
+                  <option value="none">{t('settings.smtpEncNone')}</option>
+                </select>
+              </div>
+              <div>
+                <label className="text-slate-400 block mb-1" htmlFor="smtp-username-input">
+                  {t('settings.smtpUsername')}
+                </label>
+                <input
+                  id="smtp-username-input"
+                  value={smtpCfg.username || ''}
+                  onChange={(e) => updateSMTP({ username: e.target.value })}
+                  placeholder={t('settings.noAuthPlaceholder')}
+                  className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
+                />
+              </div>
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-slate-400" htmlFor="smtp-password-input">
+                    {t('settings.smtpPassword')}
+                  </label>
+                  {smtpCfg.has_password && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setClearSmtpPassword(!clearSmtpPassword);
+                        if (!clearSmtpPassword) setSmtpPassword('');
+                      }}
+                      className={`text-[11px] transition ${
+                        clearSmtpPassword ? 'text-amber-300' : 'text-slate-400 hover:text-rose-300'
+                      }`}
+                    >
+                      {clearSmtpPassword ? t('settings.cancelClear') : t('settings.clearSaved')}
+                    </button>
+                  )}
+                </div>
+                <input
+                  id="smtp-password-input"
+                  type="password"
+                  value={smtpPassword}
+                  onChange={(e) => {
+                    setSmtpPassword(e.target.value);
+                    if (clearSmtpPassword) setClearSmtpPassword(false);
+                  }}
+                  disabled={clearSmtpPassword}
+                  autoComplete="new-password"
+                  placeholder={
+                    clearSmtpPassword
+                      ? t('settings.clearOnSave')
+                      : smtpCfg.has_password
+                        ? t('settings.savedKeep')
+                        : t('settings.noAuthPlaceholder')
+                  }
+                  className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100 disabled:opacity-50"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="text-slate-400 block mb-1" htmlFor="smtp-from-input">
+                  {t('settings.smtpFrom')}
+                </label>
+                <input
+                  id="smtp-from-input"
+                  value={smtpCfg.from || ''}
+                  onChange={(e) => updateSMTP({ from: e.target.value })}
+                  placeholder={t('settings.smtpFromPlaceholder')}
+                  className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="text-slate-400 block mb-1" htmlFor="smtp-to-input">
+                  {t('settings.smtpTo')}
+                </label>
+                <input
+                  id="smtp-to-input"
+                  value={smtpCfg.to || ''}
+                  onChange={(e) => updateSMTP({ to: e.target.value })}
+                  placeholder="alerts@example.com"
+                  className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">{t('settings.smtpToDesc')}</p>
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-800/80 bg-slate-900/50 p-3 space-y-2">
+              <label className="flex items-center gap-2 text-slate-200 font-medium">
+                <input
+                  type="checkbox"
+                  checked={!!smtpCfg.disconnect_alert}
+                  onChange={(e) => updateSMTP({ disconnect_alert: e.target.checked })}
+                />
+                {t('settings.telegramDisconnectAlert')}
+              </label>
+              <p className="text-[11px] text-slate-400">
+                {t('settings.smtpDisconnectAlertDesc')}
+              </p>
+              <div>
+                <label className="text-slate-400 block mb-1" htmlFor="smtp-alert-repeat-interval">
+                  {t('settings.telegramRepeatInterval')}
+                </label>
+                <input
+                  id="smtp-alert-repeat-interval"
+                  type="number"
+                  min={0}
+                  step={1}
+                  disabled={!smtpCfg.disconnect_alert}
+                  value={smtpRepeatIntervalInput}
+                  onChange={(e) => {
+                    setSmtpRepeatIntervalInput(e.target.value);
+                    if (smtpAlertErr) setSmtpAlertErr('');
+                  }}
+                  className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100 disabled:opacity-50"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  {t('settings.telegramRepeatIntervalHelp')}
+                </p>
+                {smtpAlertErr && (
+                  <p className="text-[11px] text-rose-400 mt-1">{smtpAlertErr}</p>
+                )}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-800/80 bg-slate-900/50 p-3 space-y-2">
+              <label className="flex items-center gap-2 text-slate-200 font-medium">
+                <input
+                  type="checkbox"
+                  checked={!!smtpProxy.enabled}
+                  onChange={(e) => updateSMTPProxy({ enabled: e.target.checked })}
+                />
+                {t('settings.smtpProxyEnable')}
+              </label>
+              <p className="text-[11px] text-slate-400">
+                {t('settings.smtpProxyDesc')}
+              </p>
+              <input
+                value={smtpProxy.address || ''}
+                onChange={(e) => updateSMTPProxy({ address: e.target.value })}
+                placeholder={t('settings.telegramProxyAddressPlaceholder')}
+                className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
+              />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <label className="text-slate-400 block mb-1">{t('settings.proxyUsernameOptional')}</label>
+                  <input
+                    value={smtpProxy.username || ''}
+                    onChange={(e) => updateSMTPProxy({ username: e.target.value })}
+                    placeholder={t('settings.proxyUsernameOptional')}
+                    className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
+                  />
+                </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-slate-400">{t('settings.proxyPasswordOptional')}</label>
+                    {smtpProxy.has_password && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setClearSmtpProxyPassword(!clearSmtpProxyPassword);
+                          if (!clearSmtpProxyPassword) setSmtpProxyPassword('');
+                        }}
+                        className={`text-[11px] transition ${
+                          clearSmtpProxyPassword
+                            ? 'text-amber-300'
+                            : 'text-slate-400 hover:text-rose-300'
+                        }`}
+                      >
+                        {clearSmtpProxyPassword
+                          ? t('settings.cancelClearProxyPassword')
+                          : t('settings.clearProxyPassword')}
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="password"
+                    value={smtpProxyPassword}
+                    onChange={(e) => {
+                      setSmtpProxyPassword(e.target.value);
+                      if (clearSmtpProxyPassword) setClearSmtpProxyPassword(false);
+                    }}
+                    disabled={clearSmtpProxyPassword}
+                    autoComplete="new-password"
+                    placeholder={
+                      clearSmtpProxyPassword
+                        ? t('settings.clearOnSave')
+                        : smtpProxy.has_password
+                          ? t('settings.savedKeep')
+                          : t('settings.proxyPasswordOptional')
+                    }
+                    className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100 disabled:opacity-50"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <button
+                type="button"
+                disabled={testingSMTP}
+                onClick={handleTestSMTP}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-100 transition disabled:opacity-60"
+              >
+                {testingSMTP ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Mail className="w-3.5 h-3.5 text-emerald-400" />
+                )}
+                {testingSMTP ? t('settings.smtpTesting') : t('settings.smtpTest')}
+              </button>
+            </div>
+
+            {smtpTestResult && (
+              <div
+                className={`rounded-lg border p-3 text-xs flex items-center gap-2 ${
+                  smtpTestResult.ok
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                    : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                }`}
+              >
+                {smtpTestResult.ok ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                ) : (
+                  <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                )}
+                <span>{smtpTestResult.ok ? smtpTestResult.message : smtpTestResult.error}</span>
+              </div>
+            )}
           </section>
 
           {/* Webhook push */}

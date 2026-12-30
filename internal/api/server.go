@@ -153,6 +153,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/settings", s.handleGetSettings)
 	s.mux.HandleFunc("PUT /api/settings", s.handleUpdateSettings)
 	s.mux.HandleFunc("POST /api/proxy/test", s.handleTestProxy)
+	s.mux.HandleFunc("POST /api/smtp/test", s.handleTestSMTP)
 	s.mux.HandleFunc("GET /api/esim/status", s.handleESIMStatus)
 	s.mux.HandleFunc("GET /api/esim/ses", s.handleESIMDiscoverSEs)
 	s.mux.HandleFunc("POST /api/esim/exec", s.handleESIMExec)
@@ -268,6 +269,13 @@ func (s *Server) handleUpsertLine(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, config.ErrInvalidSIPAccount) {
 			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if errors.Is(err, config.ErrInvalidSMTPRecipient) {
+			writeErr(w, http.StatusBadRequest, s.tr(
+				"Invalid SMTP recipient email address",
+				"线路 SMTP 收件人邮箱地址格式无效",
+			))
 			return
 		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -461,11 +469,30 @@ type webhookSettingsPayload struct {
 	IncomingCall *bool   `json:"incoming_call"`
 }
 
+type smtpSettingsPayload struct {
+	Enabled                *bool                `json:"enabled"`
+	Host                   *string              `json:"host"`
+	Port                   *int                 `json:"port"`
+	Encryption             *string              `json:"encryption"`
+	Username               *string              `json:"username"`
+	Password               *string              `json:"password"`
+	ClearPassword          bool                 `json:"clear_password"`
+	From                   *string              `json:"from"`
+	To                     *string              `json:"to"`
+	IncomingSMS            *bool                `json:"incoming_sms"`
+	IncomingCall           *bool                `json:"incoming_call"`
+	DisconnectAlert        *bool                `json:"disconnect_alert"`
+	AlertRepeatIntervalSec *int                 `json:"alert_repeat_interval_sec"`
+	Proxy                  *socks5UpdatePayload `json:"proxy"`
+	ClearProxyPassword     bool                 `json:"clear_proxy_password"`
+}
+
 type notificationsSettingsPayload struct {
 	Webhook  *webhookSettingsPayload  `json:"webhook"`
 	SMSAPI   *smsAPISettingsPayload   `json:"sms_api"`
 	RSS      *rssSettingsPayload      `json:"rss"`
 	Telegram *telegramSettingsPayload `json:"telegram"`
+	SMTP     *smtpSettingsPayload     `json:"smtp"`
 }
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
@@ -543,6 +570,93 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 				"持续未恢复告警间隔时间不能小于 0",
 			))
 			return
+		}
+	}
+	if body.Notifications != nil && body.Notifications.SMTP != nil {
+		p := body.Notifications.SMTP
+		cur := s.cfgMgr.Snapshot().Notifications.SMTP
+		nextEnabled := cur.Enabled
+		if p.Enabled != nil {
+			nextEnabled = *p.Enabled
+		}
+		nextHost := strings.TrimSpace(cur.Host)
+		if p.Host != nil {
+			nextHost = strings.TrimSpace(*p.Host)
+		}
+		nextPort := cur.Port
+		if p.Port != nil {
+			if *p.Port < 1 || *p.Port > 65535 {
+				writeErr(w, http.StatusBadRequest, s.tr(
+					"SMTP port must be between 1 and 65535",
+					"SMTP 端口必须在 1 到 65535 之间",
+				))
+				return
+			}
+			nextPort = *p.Port
+		}
+		_ = nextPort
+		if p.Encryption != nil && !config.IsSupportedSMTPEncryption(*p.Encryption) {
+			writeErr(w, http.StatusBadRequest, s.tr(
+				"Unsupported SMTP encryption mode",
+				"不支持的 SMTP 加密模式",
+			))
+			return
+		}
+		nextUser := strings.TrimSpace(cur.Username)
+		if p.Username != nil {
+			nextUser = strings.TrimSpace(*p.Username)
+		}
+		nextFrom := strings.TrimSpace(cur.From)
+		if p.From != nil {
+			nextFrom = strings.TrimSpace(*p.From)
+		}
+		nextTo := strings.TrimSpace(cur.To)
+		if p.To != nil {
+			nextTo = strings.TrimSpace(*p.To)
+		}
+		if p.AlertRepeatIntervalSec != nil && *p.AlertRepeatIntervalSec < 0 {
+			writeErr(w, http.StatusBadRequest, s.tr(
+				"SMTP alert_repeat_interval_sec must be 0 or greater",
+				"SMTP 持续未恢复告警间隔时间不能小于 0",
+			))
+			return
+		}
+		if err := config.ValidateSMTPHost(nextHost); err != nil {
+			writeErr(w, http.StatusBadRequest, s.tr(
+				"Invalid SMTP server host: "+err.Error(),
+				"SMTP 服务器地址格式无效: "+err.Error(),
+			))
+			return
+		}
+		if err := config.ValidateSMTPFromField(nextFrom); err != nil {
+			writeErr(w, http.StatusBadRequest, s.tr(
+				"Invalid SMTP sender email address",
+				"SMTP 发件人邮箱地址格式无效",
+			))
+			return
+		}
+		if _, err := config.ParseSMTPRecipients(nextTo); err != nil {
+			writeErr(w, http.StatusBadRequest, s.tr(
+				"Invalid SMTP default recipient email address",
+				"SMTP 默认收件人邮箱地址格式无效",
+			))
+			return
+		}
+		if nextEnabled {
+			if nextHost == "" {
+				writeErr(w, http.StatusBadRequest, s.tr(
+					"SMTP server host cannot be empty when SMTP is enabled",
+					"启用 SMTP 邮件推送时服务器地址不能为空",
+				))
+				return
+			}
+			if _, err := config.ParseSMTPFrom(nextFrom, nextUser); err != nil {
+				writeErr(w, http.StatusBadRequest, s.tr(
+					"Valid sender address (From) or email Username is required when SMTP is enabled",
+					"启用 SMTP 邮件推送时必须填写有效的发件人地址（From）或邮箱格式用户名",
+				))
+				return
+			}
 		}
 	}
 	if body.Language != nil && !config.IsSupportedLanguage(*body.Language) {
@@ -667,6 +781,72 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 				}
 				n.Telegram = tg
 			}
+			if p := body.Notifications.SMTP; p != nil {
+				sm := c.Notifications.SMTP
+				if p.Enabled != nil {
+					sm.Enabled = *p.Enabled
+				}
+				if p.Host != nil {
+					sm.Host = strings.TrimSpace(*p.Host)
+				}
+				if p.Port != nil {
+					sm.Port = *p.Port
+				}
+				if p.Encryption != nil {
+					sm.Encryption = config.NormalizeSMTPEncryption(*p.Encryption)
+				}
+				if p.Username != nil {
+					sm.Username = strings.TrimSpace(*p.Username)
+				}
+				if p.ClearPassword {
+					sm.Password = ""
+				} else if p.Password != nil && *p.Password != "" {
+					sm.Password = *p.Password
+				}
+				if p.From != nil {
+					sm.From = strings.TrimSpace(*p.From)
+				}
+				if p.To != nil {
+					sm.To = strings.TrimSpace(*p.To)
+				}
+				if p.IncomingSMS != nil {
+					sm.IncomingSMS = *p.IncomingSMS
+				}
+				if p.IncomingCall != nil {
+					sm.IncomingCall = *p.IncomingCall
+				}
+				if p.DisconnectAlert != nil {
+					sm.DisconnectAlert = *p.DisconnectAlert
+				}
+				if p.AlertRepeatIntervalSec != nil {
+					sm.AlertRepeatIntervalSec = *p.AlertRepeatIntervalSec
+				}
+				if p.Proxy != nil {
+					proxy := config.SOCKS5Config{
+						Enabled:       p.Proxy.Enabled,
+						Address:       p.Proxy.Address,
+						Username:      p.Proxy.Username,
+						Password:      p.Proxy.Password,
+						RemoteDNS:     p.Proxy.RemoteDNS,
+						IPFamily:      p.Proxy.IPFamily,
+						ClearPassword: p.ClearProxyPassword || p.Proxy.ClearPassword,
+					}
+					config.NormalizeSOCKS5(&proxy)
+					if proxy.ClearPassword || (strings.TrimSpace(proxy.Username) == "" && proxy.Password == "") {
+						proxy.Password = ""
+					} else if proxy.Password == "" {
+						proxy.Password = sm.Proxy.Password
+					}
+					proxy.ClearPassword = false
+					config.NormalizeSOCKS5(&proxy)
+					sm.Proxy = proxy
+				} else if p.ClearProxyPassword {
+					sm.Proxy.Password = ""
+					config.NormalizeSOCKS5(&sm.Proxy)
+				}
+				sm.ClearPassword = false
+				n.SMTP = sm
+			}
 			c.Notifications = n
 		}
 		if body.Logging != nil {
@@ -752,6 +932,157 @@ func (s *Server) handleTestProxy(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	res := socks5.TestConnectivityLang(ctx, socks5.FromConfig(s5), target, s.currentLanguage())
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleTestSMTP(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 16384)
+	var req struct {
+		Host               string               `json:"host"`
+		Port               int                  `json:"port"`
+		Encryption         string               `json:"encryption"`
+		Username           string               `json:"username"`
+		Password           string               `json:"password"`
+		ClearPassword      bool                 `json:"clear_password"`
+		From               string               `json:"from"`
+		To                 string               `json:"to"`
+		Proxy              *socks5UpdatePayload `json:"proxy"`
+		ClearProxyPassword bool                 `json:"clear_proxy_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+
+	port := req.Port
+	if port == 0 {
+		port = config.DefaultSMTPPort
+	}
+	if port < 1 || port > 65535 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": false,
+			"error": s.tr(
+				"SMTP port must be between 1 and 65535",
+				"SMTP 端口必须在 1 到 65535 之间",
+			),
+		})
+		return
+	}
+	if !config.IsSupportedSMTPEncryption(req.Encryption) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": false,
+			"error": s.tr(
+				"Unsupported SMTP encryption mode",
+				"不支持的 SMTP 加密模式",
+			),
+		})
+		return
+	}
+
+	smtpCfg := config.SMTPConfig{
+		Enabled:    true,
+		Host:       strings.TrimSpace(req.Host),
+		Port:       port,
+		Encryption: config.NormalizeSMTPEncryption(req.Encryption),
+		Username:   strings.TrimSpace(req.Username),
+		Password:   req.Password,
+		From:       strings.TrimSpace(req.From),
+		To:         strings.TrimSpace(req.To),
+	}
+
+	// Anti-exfiltration: only reuse saved SMTP/proxy passwords when the caller
+	// left password blank AND the destination endpoint + username match saved config.
+	if s.cfgMgr != nil {
+		saved := s.cfgMgr.Snapshot().Notifications.SMTP
+		if smtpCfg.Password == "" && !req.ClearPassword && smtpCfg.Username != "" &&
+			strings.EqualFold(smtpCfg.Host, strings.TrimSpace(saved.Host)) &&
+			smtpCfg.Port == saved.Port &&
+			smtpCfg.Encryption == config.NormalizeSMTPEncryption(saved.Encryption) &&
+			smtpCfg.Username == strings.TrimSpace(saved.Username) {
+			smtpCfg.Password = saved.Password
+		}
+		if req.Proxy != nil {
+			proxy := config.SOCKS5Config{
+				Enabled:       req.Proxy.Enabled,
+				Address:       req.Proxy.Address,
+				Username:      req.Proxy.Username,
+				Password:      req.Proxy.Password,
+				RemoteDNS:     req.Proxy.RemoteDNS,
+				IPFamily:      req.Proxy.IPFamily,
+				ClearPassword: req.ClearProxyPassword || req.Proxy.ClearPassword,
+			}
+			config.NormalizeSOCKS5(&proxy)
+			if proxy.Enabled && proxy.Password == "" && !proxy.ClearPassword && proxy.Username != "" {
+				savedProxy := saved.Proxy
+				config.NormalizeSOCKS5(&savedProxy)
+				if proxy.Address == savedProxy.Address && proxy.Username == savedProxy.Username {
+					proxy.Password = savedProxy.Password
+				}
+			}
+			proxy.ClearPassword = false
+			config.NormalizeSOCKS5(&proxy)
+			smtpCfg.Proxy = proxy
+		}
+	}
+
+	if smtpCfg.Host == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": false,
+			"error": s.tr(
+				"enter an SMTP server host",
+				"请输入 SMTP 服务器地址",
+			),
+		})
+		return
+	}
+	if err := config.ValidateSMTPHost(smtpCfg.Host); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":    false,
+			"error": err.Error(),
+		})
+		return
+	}
+	if _, err := config.ParseSMTPFrom(smtpCfg.From, smtpCfg.Username); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": false,
+			"error": s.tr(
+				"enter a valid sender email address (From) or email username",
+				"请输入有效的发件人邮箱地址（From）或邮箱格式用户名",
+			),
+		})
+		return
+	}
+	recipients, err := config.ParseSMTPRecipients(smtpCfg.To)
+	if err != nil || len(recipients) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": false,
+			"error": s.tr(
+				"enter at least one valid recipient email address (To)",
+				"请输入至少一个有效的收件人邮箱地址（To）",
+			),
+		})
+		return
+	}
+
+	disp := s.pushDisp
+	if disp == nil {
+		disp = notify.NewDispatcher(s.cfgMgr, s.logger)
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	if err := disp.SendTestEmail(ctx, smtpCfg, s.currentLanguage()); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":    false,
+			"error": err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true,
+		"message": s.tr(
+			"Test email sent successfully",
+			"测试邮件已成功发送",
+		),
+	})
 }
 
 func (s *Server) handleESIMStatus(w http.ResponseWriter, _ *http.Request) {

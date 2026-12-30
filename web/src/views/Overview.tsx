@@ -5,6 +5,7 @@ import {
   Cpu,
   Globe,
   Loader2,
+  Mail,
   PlusCircle,
   Power,
   RefreshCw,
@@ -20,6 +21,7 @@ import {
 import { apiFetch, useGatewayStore } from '../store/useGatewayStore';
 import type {
   LineConfig,
+  LineSMTPConfig,
   LineTelegramConfig,
   NotifyTargetMode,
   ProxyMode,
@@ -65,6 +67,12 @@ const DEFAULT_LINE_TELEGRAM: LineTelegramConfig = {
   chat_id: '',
 };
 
+const DEFAULT_LINE_SMTP: LineSMTPConfig = {
+  push_mode: 'global',
+  alert_mode: 'global',
+  to: '',
+};
+
 function computeEPDGFQDN(ed: Partial<LineConfig>): string {
   const override = (ed.epdg_override || '').trim();
   if (override) return override;
@@ -76,7 +84,7 @@ function computeEPDGFQDN(ed: Partial<LineConfig>): string {
 
 export const Overview: React.FC = () => {
   const t = useT();
-  const { cards, lines, defaultUserAgent, globalSocks5, globalTelegram, refreshAll } = useGatewayStore();
+  const { cards, lines, defaultUserAgent, globalSocks5, globalTelegram, globalSMTP, refreshAll } = useGatewayStore();
   const [scanning, setScanning] = useState(false);
   const [editing, setEditing] = useState<Partial<LineConfig> & { pin?: string; reader_id?: string } | null>(null);
   const [saving, setSaving] = useState(false);
@@ -147,6 +155,7 @@ export const Overview: React.FC = () => {
         notifications: {
           ...(existing.notifications || {}),
           telegram: { ...DEFAULT_LINE_TELEGRAM, ...(existing.notifications?.telegram || {}) },
+          smtp: { ...DEFAULT_LINE_SMTP, ...(existing.notifications?.smtp || {}) },
         },
         pin: '',
       });
@@ -170,7 +179,10 @@ export const Overview: React.FC = () => {
       user_agent: dev.user_agent,
       proxy_mode: 'inherit',
       socks5: { ...DEFAULT_LINE_SOCKS5 },
-      notifications: { telegram: { ...DEFAULT_LINE_TELEGRAM } },
+      notifications: {
+        telegram: { ...DEFAULT_LINE_TELEGRAM },
+        smtp: { ...DEFAULT_LINE_SMTP },
+      },
       apn: 'ims',
       idr_mode: 'apn',
       cp_mode: 'auto',
@@ -243,6 +255,7 @@ export const Overview: React.FC = () => {
       }
       const shouldAutoStart = !current.id || current.enabled !== false;
       const lineTg = { ...DEFAULT_LINE_TELEGRAM, ...(current.notifications?.telegram || {}) };
+      const lineSMTP = { ...DEFAULT_LINE_SMTP, ...(current.notifications?.smtp || {}) };
       await apiFetch('/api/lines', {
         method: 'POST',
         body: JSON.stringify({
@@ -259,6 +272,11 @@ export const Overview: React.FC = () => {
               chat_id: (lineTg.chat_id || '').trim(),
               bot_token: clearLineBotToken ? '' : lineBotToken.trim(),
               clear_token: clearLineBotToken,
+            },
+            smtp: {
+              push_mode: lineSMTP.push_mode || 'global',
+              alert_mode: lineSMTP.alert_mode || 'global',
+              to: (lineSMTP.to || '').trim(),
             },
           },
         }),
@@ -620,6 +638,7 @@ export const Overview: React.FC = () => {
                             notifications: {
                               ...(line.notifications || {}),
                               telegram: { ...DEFAULT_LINE_TELEGRAM, ...(line.notifications?.telegram || {}) },
+                              smtp: { ...DEFAULT_LINE_SMTP, ...(line.notifications?.smtp || {}) },
                             },
                             pin: '',
                           });
@@ -1190,6 +1209,114 @@ export const Overview: React.FC = () => {
                         showAlertMasterOffHint && (
                           <p className="text-[11px] text-amber-300">
                             {t('overview.modal.telegramAlertMasterOffHint')}
+                          </p>
+                        )
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {(() => {
+                  const lineSMTP: LineSMTPConfig = {
+                    ...DEFAULT_LINE_SMTP,
+                    ...(editing.notifications?.smtp || {}),
+                  };
+                  const updateLineSMTP = (patch: Partial<LineSMTPConfig>) =>
+                    setEditing({
+                      ...editing,
+                      notifications: {
+                        ...(editing.notifications || {}),
+                        smtp: { ...lineSMTP, ...patch },
+                      },
+                    });
+                  const smtpPushMode: NotifyTargetMode = lineSMTP.push_mode || 'global';
+                  const smtpAlertMode: NotifyTargetMode = lineSMTP.alert_mode || 'global';
+                  const usesDedicatedSMTP =
+                    smtpPushMode === 'custom' ||
+                    smtpPushMode === 'both' ||
+                    smtpAlertMode === 'custom' ||
+                    smtpAlertMode === 'both';
+                  const hasEffectiveLineTo = (lineSMTP.to || '').trim().length > 0;
+                  const showEmptySMTPWarning = usesDedicatedSMTP && !hasEffectiveLineTo;
+                  const showSMTPGlobalDisabledHint =
+                    !globalSMTP.enabled && (smtpPushMode !== 'off' || smtpAlertMode !== 'off');
+                  const showSMTPAlertMasterOffHint =
+                    globalSMTP.enabled && !globalSMTP.disconnect_alert && smtpAlertMode !== 'off';
+
+                  return (
+                    <div className="rounded-xl border border-slate-800 bg-slate-950/40 p-3.5 space-y-3">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                        <Mail className="w-4 h-4 text-emerald-400" />
+                        {t('overview.modal.smtpTitle')}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="text-slate-400 block mb-1" htmlFor="line-smtp-push-mode">
+                            {t('overview.modal.pushTarget')}
+                          </label>
+                          <select
+                            id="line-smtp-push-mode"
+                            value={smtpPushMode}
+                            onChange={(e) =>
+                              updateLineSMTP({ push_mode: e.target.value as NotifyTargetMode })
+                            }
+                            className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-slate-100"
+                          >
+                            <option value="global">{t('overview.notifyTarget.global')}</option>
+                            <option value="custom">{t('overview.notifyTarget.custom')}</option>
+                            <option value="both">{t('overview.notifyTarget.both')}</option>
+                            <option value="off">{t('overview.notifyTarget.off')}</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="text-slate-400 block mb-1" htmlFor="line-smtp-alert-mode">
+                            {t('overview.modal.alertTarget')}
+                          </label>
+                          <select
+                            id="line-smtp-alert-mode"
+                            value={smtpAlertMode}
+                            onChange={(e) =>
+                              updateLineSMTP({ alert_mode: e.target.value as NotifyTargetMode })
+                            }
+                            className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-slate-100"
+                          >
+                            <option value="global">{t('overview.notifyTarget.global')}</option>
+                            <option value="custom">{t('overview.notifyTarget.custom')}</option>
+                            <option value="both">{t('overview.notifyTarget.both')}</option>
+                            <option value="off">{t('overview.notifyTarget.off')}</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="text-slate-400 block mb-1" htmlFor="line-smtp-to">
+                          {t('overview.modal.smtpTo')}
+                        </label>
+                        <input
+                          id="line-smtp-to"
+                          value={lineSMTP.to || ''}
+                          onChange={(e) => updateLineSMTP({ to: e.target.value })}
+                          placeholder={t('overview.modal.smtpToPlaceholder')}
+                          className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
+                        />
+                      </div>
+
+                      {showEmptySMTPWarning && (
+                        <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-200">
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                          <span>{t('overview.modal.smtpEmptyCustomWarn')}</span>
+                        </div>
+                      )}
+
+                      {showSMTPGlobalDisabledHint ? (
+                        <p className="text-[11px] text-amber-300">
+                          {t('overview.modal.smtpGlobalDisabledHint')}
+                        </p>
+                      ) : (
+                        showSMTPAlertMasterOffHint && (
+                          <p className="text-[11px] text-amber-300">
+                            {t('overview.modal.smtpAlertMasterOffHint')}
                           </p>
                         )
                       )}

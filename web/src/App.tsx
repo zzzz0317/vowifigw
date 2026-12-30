@@ -1,6 +1,8 @@
 import React, { useEffect } from 'react';
 import {
   Cpu,
+  ExternalLink,
+  Github,
   LayoutDashboard,
   LogOut,
   MessageSquare,
@@ -23,7 +25,7 @@ import { EsimView } from './views/EsimView';
 import { LogsView } from './views/LogsView';
 import { SettingsView } from './views/SettingsView';
 import { useT } from './i18n/useT';
-import { Brand } from './components/Brand';
+import { Brand, PROJECT_URL } from './components/Brand';
 
 export const App: React.FC = () => {
   const t = useT();
@@ -134,6 +136,16 @@ export const App: React.FC = () => {
               <span className={`w-2 h-2 rounded-full ${wsConnected ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'}`} />
               {wsConnected ? t('app.wsLive') : t('app.wsReconnecting')}
             </span>
+            <a
+              href={PROJECT_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center justify-center p-1.5 rounded-full bg-slate-900 border border-slate-800 text-slate-300 hover:border-indigo-500/40 hover:text-indigo-300 transition"
+              title={t('app.projectLink')}
+              aria-label={t('app.projectLink')}
+            >
+              <Github className="w-3.5 h-3.5" />
+            </a>
             <button
               type="button"
               onClick={() => void logout()}
@@ -156,6 +168,24 @@ export const App: React.FC = () => {
         {activeTab === 'logs' && <LogsView />}
         {activeTab === 'settings' && <SettingsView />}
       </main>
+
+      {/* Footer */}
+      <footer className="border-t border-slate-800/60 py-3 px-4">
+        <div className="max-w-7xl mx-auto flex items-center justify-center gap-2 text-[11px] text-slate-500">
+          <Brand className="text-xs opacity-80" />
+          <span>·</span>
+          <a
+            href={PROJECT_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 hover:text-indigo-300 transition"
+          >
+            <Github className="w-3.5 h-3.5" />
+            <span>github.com/zzzz0317/vowifigw</span>
+            <ExternalLink className="w-3 h-3 opacity-70" />
+          </a>
+        </div>
+      </footer>
     </div>
   );
 };

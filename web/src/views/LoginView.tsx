@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
-import { LockKeyhole, LogIn, Radio } from 'lucide-react';
+import { ExternalLink, Github, LockKeyhole, LogIn, Radio } from 'lucide-react';
 import { useGatewayStore } from '../store/useGatewayStore';
 import { useT } from '../i18n/useT';
-import { Brand } from '../components/Brand';
+import { Brand, PROJECT_URL } from '../components/Brand';
 
 export const LoginView: React.FC = () => {
   const t = useT();
@@ -85,6 +85,19 @@ export const LoginView: React.FC = () => {
           <code className="mx-1 text-slate-400">VOWIFIGW_ADMIN_PASSWORD</code>
           {t('login.hintAfter')}
         </p>
+
+        <div className="mt-5 pt-4 border-t border-slate-800/80 flex items-center justify-center">
+          <a
+            href={PROJECT_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-indigo-300 transition"
+          >
+            <Github className="w-3.5 h-3.5" />
+            <span>github.com/zzzz0317/vowifigw</span>
+            <ExternalLink className="w-3 h-3 opacity-70" />
+          </a>
+        </div>
       </div>
     </div>
   );

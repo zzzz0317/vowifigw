@@ -1,5 +1,7 @@
 import React from 'react';
 
+export const PROJECT_URL = 'https://github.com/zzzz0317/vowifigw/';
+
 /**
  * Wordmark for the console. "VoWiFi" is kept in the primary text color and
  * "GW" in a muted accent so the two parts read as one plain, compact name.

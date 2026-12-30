@@ -12,8 +12,10 @@ func TestUpsertLineRejectsEmptySIPAccountPassword(t *testing.T) {
 		t.Fatal(err)
 	}
 	line := LineConfig{
-		ID:   "1",
-		Name: "Test",
+		ID:    "1",
+		Name:  "Test",
+		ICCID: "8944100000000000001",
+		IMSI:  "234100000000001",
 		SIPAccounts: []SIPAccount{{
 			Username: "alice",
 			Password: "",
@@ -30,8 +32,10 @@ func TestUpsertLineAcceptsNonEmptySIPAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 	line := LineConfig{
-		ID:   "1",
-		Name: "Test",
+		ID:    "1",
+		Name:  "Test",
+		ICCID: "8944100000000000001",
+		IMSI:  "234100000000001",
 		SIPAccounts: []SIPAccount{{
 			Username: "alice",
 			Password: "sip-secret-2026",
@@ -52,8 +56,10 @@ func TestUpsertLineRejectsDuplicateSIPAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 	line := LineConfig{
-		ID:   "1",
-		Name: "Test",
+		ID:    "1",
+		Name:  "Test",
+		ICCID: "8944100000000000001",
+		IMSI:  "234100000000001",
 		SIPAccounts: []SIPAccount{
 			{Username: "alice", Password: "sip-secret-1"},
 			{Username: "alice", Password: "sip-secret-2"},
@@ -70,8 +76,10 @@ func TestUpsertLinePreservesBlankSIPPasswordForExistingUsername(t *testing.T) {
 		t.Fatal(err)
 	}
 	line := LineConfig{
-		ID:   "1",
-		Name: "Test",
+		ID:    "1",
+		Name:  "Test",
+		ICCID: "8944100000000000001",
+		IMSI:  "234100000000001",
 		SIPAccounts: []SIPAccount{{
 			Username: "alice",
 			Password: "sip-secret-2026",
@@ -87,8 +95,10 @@ func TestUpsertLinePreservesBlankSIPPasswordForExistingUsername(t *testing.T) {
 	}
 
 	update := LineConfig{
-		ID:   "1",
-		Name: "Test updated",
+		ID:    "1",
+		Name:  "Test updated",
+		ICCID: "8944100000000000001",
+		IMSI:  "234100000000001",
 		SIPAccounts: []SIPAccount{{
 			Username: "alice",
 			Password: "",

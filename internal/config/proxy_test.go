@@ -100,6 +100,7 @@ func TestUpsertLineSOCKS5PasswordPreserveAndClear(t *testing.T) {
 	created, err := mgr.UpsertLine(LineConfig{
 		ID:        "1",
 		Name:      "SIM-1",
+		ICCID:     "8930222000000000001",
 		IMSI:      "302220123456789",
 		ProxyMode: "custom",
 		SOCKS5: SOCKS5Config{
@@ -119,6 +120,7 @@ func TestUpsertLineSOCKS5PasswordPreserveAndClear(t *testing.T) {
 	updated, err := mgr.UpsertLine(LineConfig{
 		ID:        "1",
 		Name:      "SIM-1-renamed",
+		ICCID:     "8930222000000000001",
 		IMSI:      "302220123456789",
 		ProxyMode: "custom",
 		SOCKS5: SOCKS5Config{
@@ -138,6 +140,7 @@ func TestUpsertLineSOCKS5PasswordPreserveAndClear(t *testing.T) {
 	cleared, err := mgr.UpsertLine(LineConfig{
 		ID:        "1",
 		Name:      "SIM-1-renamed",
+		ICCID:     "8930222000000000001",
 		IMSI:      "302220123456789",
 		ProxyMode: "custom",
 		SOCKS5: SOCKS5Config{
@@ -157,6 +160,7 @@ func TestUpsertLineSOCKS5PasswordPreserveAndClear(t *testing.T) {
 	if _, err := mgr.UpsertLine(LineConfig{
 		ID:        "1",
 		Name:      "SIM-1",
+		ICCID:     "8930222000000000001",
 		IMSI:      "302220123456789",
 		ProxyMode: "custom",
 		SOCKS5: SOCKS5Config{
@@ -170,6 +174,7 @@ func TestUpsertLineSOCKS5PasswordPreserveAndClear(t *testing.T) {
 	noUser, err := mgr.UpsertLine(LineConfig{
 		ID:        "1",
 		Name:      "SIM-1",
+		ICCID:     "8930222000000000001",
 		IMSI:      "302220123456789",
 		ProxyMode: "custom",
 		SOCKS5: SOCKS5Config{

@@ -108,6 +108,7 @@ func TestRSSFeedAuthOrderingStatusAndUnreadSafety(t *testing.T) {
 		ID:          "1",
 		Name:        "Backup SIM",
 		Enabled:     false,
+		ICCID:       "8944100000000000001",
 		IMSI:        "234101000000001",
 		SIPAccounts: []config.SIPAccount{{Username: "sim1", Password: "secret-password-1"}},
 	}); err != nil {
@@ -117,6 +118,7 @@ func TestRSSFeedAuthOrderingStatusAndUnreadSafety(t *testing.T) {
 		ID:          "2",
 		Name:        "Primary <UK>",
 		Enabled:     true,
+		ICCID:       "8944100000000000002",
 		IMSI:        "234101000000002",
 		MSISDN:      "+447700900123",
 		SIPAccounts: []config.SIPAccount{{Username: "sim2", Password: "secret-password-2"}},

@@ -259,6 +259,13 @@ func (s *Server) handleUpsertLine(w http.ResponseWriter, r *http.Request) {
 	}
 	saved, err := s.cfgMgr.UpsertLine(line)
 	if err != nil {
+		if errors.Is(err, config.ErrInvalidLineIdentity) {
+			writeErr(w, http.StatusBadRequest, s.tr(
+				"Cannot create or save line configuration without a valid SIM card (ICCID and IMSI cannot be empty)",
+				"未读取到有效的 SIM 卡信息（ICCID 和 IMSI 不能为空），无法创建或保存配置",
+			))
+			return
+		}
 		if errors.Is(err, config.ErrInvalidSIPAccount) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return

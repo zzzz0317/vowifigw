@@ -47,6 +47,7 @@ func TestLineAPIMasksAndPreservesCredentialPasswords(t *testing.T) {
 	)
 	create := `{
 		"id":"1","name":"Test","enabled":false,
+		"iccid":"8944100000000000001","imsi":"234100000000001",
 		"sip_accounts":[{"username":"alice","password":"` + sipPassword + `"}],
 		"webrtc":{"enabled":true,"username":"webrtc-1","password":"` + webrtcPassword + `"}
 	}`
@@ -83,6 +84,7 @@ func TestLineAPIMasksAndPreservesCredentialPasswords(t *testing.T) {
 	// Blank passwords on an existing username must preserve the saved secrets.
 	update := `{
 		"id":"1","name":"Test updated","enabled":false,
+		"iccid":"8944100000000000001","imsi":"234100000000001",
 		"sip_accounts":[{"username":"alice","password":""}],
 		"webrtc":{"enabled":true,"username":"webrtc-1","password":""}
 	}`
@@ -102,6 +104,7 @@ func TestLineAPIMasksAndPreservesCredentialPasswords(t *testing.T) {
 	// with an empty password.
 	create = `{
 		"id":"1","name":"Test updated","enabled":false,
+		"iccid":"8944100000000000001","imsi":"234100000000001",
 		"sip_accounts":[{"username":"bob","password":""}],
 		"webrtc":{"enabled":true,"username":"webrtc-1","password":""}
 	}`

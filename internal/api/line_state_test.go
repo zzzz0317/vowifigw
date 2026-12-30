@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -64,6 +65,7 @@ func TestStopAndStartLinePersistEnabledAcrossRestart(t *testing.T) {
 		ID:          "1",
 		Name:        "Line One",
 		Enabled:     true,
+		ICCID:       "8944100000000000001",
 		IMSI:        "234101000000001",
 		PIN:         "1234",
 		SIPAccounts: []config.SIPAccount{{Username: "sim1", Password: "pw1"}},
@@ -74,6 +76,7 @@ func TestStopAndStartLinePersistEnabledAcrossRestart(t *testing.T) {
 		ID:          "2",
 		Name:        "Line Two",
 		Enabled:     true,
+		ICCID:       "8944100000000000002",
 		IMSI:        "234101000000002",
 		SIPAccounts: []config.SIPAccount{{Username: "sim2", Password: "pw2"}},
 	}); err != nil {
@@ -135,7 +138,7 @@ func TestStopAndStartLinePersistEnabledAcrossRestart(t *testing.T) {
 	}
 
 	// Editing stopped line 1 with enabled=false & auto_start=false must keep it stopped and update Name.
-	editBody := `{"id":"1","name":"Line One Edited","enabled":false,"auto_start":false,"imsi":"234101000000001","sip_accounts":[{"username":"sim1","password":""}]}`
+	editBody := `{"id":"1","name":"Line One Edited","enabled":false,"auto_start":false,"iccid":"8944100000000000001","imsi":"234101000000001","sip_accounts":[{"username":"sim1","password":""}]}`
 	editReq := httptest.NewRequest(http.MethodPost, "/api/lines", strings.NewReader(editBody))
 	editRec := httptest.NewRecorder()
 	s2.mux.ServeHTTP(editRec, editReq)
@@ -177,5 +180,81 @@ func TestStopAndStartLinePersistEnabledAcrossRestart(t *testing.T) {
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("POST %s status=%d body=%s, want 404", path, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestUpsertLineAPIRejectsEmptyICCIDOrIMSI(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	cfgMgr, err := config.LoadOrInit(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadOrInit: %v", err)
+	}
+	logHub := logging.NewHub("error", 50, io.Discard)
+	supMgr := supervisor.NewManager(t.Context(), cfgMgr, nil, logHub, nil)
+	t.Cleanup(supMgr.ShutdownAll)
+
+	s := &Server{
+		cfgMgr: cfgMgr,
+		supMgr: supMgr,
+		logHub: logHub,
+		mux:    http.NewServeMux(),
+	}
+	s.registerRoutes()
+
+	payloads := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "both empty",
+			body: `{"name":"Empty","enabled":true,"auto_start":true,"iccid":"","imsi":"","sip_accounts":[{"username":"sim1","password":"pw1"}]}`,
+		},
+		{
+			name: "empty iccid",
+			body: `{"name":"No ICCID","enabled":true,"auto_start":true,"iccid":"   ","imsi":"234101000000001","sip_accounts":[{"username":"sim1","password":"pw1"}]}`,
+		},
+		{
+			name: "empty imsi",
+			body: `{"name":"No IMSI","enabled":true,"auto_start":true,"iccid":"8944100000000000001","imsi":"   ","sip_accounts":[{"username":"sim1","password":"pw1"}]}`,
+		},
+	}
+
+	for _, lang := range []string{"en", "zh-CN"} {
+		cfgMgr.UpdateGlobal(func(c *config.Config) {
+			c.Language = lang
+		})
+		for _, tc := range payloads {
+			t.Run(lang+"/"+tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/api/lines", strings.NewReader(tc.body))
+				rec := httptest.NewRecorder()
+				s.mux.ServeHTTP(rec, req)
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("status=%d body=%s, want 400", rec.Code, rec.Body.String())
+				}
+				var resp struct {
+					OK    bool   `json:"ok"`
+					Error string `json:"error"`
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+					t.Fatalf("decode response: %v (body=%s)", err, rec.Body.String())
+				}
+				if resp.OK || strings.TrimSpace(resp.Error) == "" {
+					t.Fatalf("unexpected error response: %+v", resp)
+				}
+				if lang == "zh-CN" && !strings.Contains(resp.Error, "ICCID 和 IMSI 不能为空") {
+					t.Fatalf("expected zh-CN error message, got %q", resp.Error)
+				}
+				if lang == "en" && !strings.Contains(resp.Error, "ICCID and IMSI cannot be empty") {
+					t.Fatalf("expected en error message, got %q", resp.Error)
+				}
+			})
+		}
+	}
+
+	if got := cfgMgr.Snapshot().Lines; len(got) != 0 {
+		t.Fatalf("expected 0 persisted lines, got %+v", got)
+	}
+	if got := supMgr.ListStatuses(); len(got) != 0 {
+		t.Fatalf("expected 0 supervisor statuses, got %+v", got)
 	}
 }

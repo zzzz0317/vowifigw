@@ -111,7 +111,14 @@ export const Overview: React.FC = () => {
   const openProvisionModal = (card: SIMIdentity) => {
     resetProxyModalState();
     const existing = lines.find((l) => card.iccid && l.iccid === card.iccid);
+    const hasSimIdentity = Boolean(
+      card.present && ((card.iccid?.trim() && card.imsi?.trim()) || card.pin_enabled),
+    );
+    if (!card.present || (!existing && !hasSimIdentity)) {
+      return;
+    }
     if (existing) {
+      setErrMsg('');
       setEditing({
         ...existing,
         proxy_mode: existing.proxy_mode || 'inherit',
@@ -162,21 +169,21 @@ export const Overview: React.FC = () => {
     try {
       let current = { ...editing };
       const readerCard = current.reader_id ? cards.find((c) => c.reader_id === current.reader_id) : undefined;
-      if (!current.imsi && readerCard?.pin_enabled && !current.pin) {
+      if ((!current.imsi?.trim() || !current.iccid?.trim()) && readerCard?.pin_enabled && !current.pin) {
         setErrMsg(t('overview.err.pinRequired'));
         setSaving(false);
         return;
       }
-      if (!current.imsi && current.reader_id && current.pin) {
+      if ((!current.imsi?.trim() || !current.iccid?.trim()) && current.reader_id && current.pin) {
         const res = await apiFetch<{ ok: boolean; card: SIMIdentity }>('/api/readers/verify-pin', {
           method: 'POST',
           body: JSON.stringify({ reader_id: current.reader_id, pin: current.pin }),
         });
-        current.imsi = res.card.imsi;
-        current.mcc = res.card.mcc;
-        current.mnc = res.card.mnc;
+        current.imsi = current.imsi?.trim() || res.card.imsi || '';
+        current.iccid = current.iccid?.trim() || res.card.iccid || '';
+        current.mcc = res.card.mcc || current.mcc;
+        current.mnc = res.card.mnc || current.mnc;
         current.smsc = current.smsc || res.card.smsc;
-        current.iccid = current.iccid || res.card.iccid;
         if ((!current.name || current.name === 'New VoWiFi SIM') && res.card.mcc && res.card.mnc) {
           current.name = `SIM ${res.card.mcc}-${res.card.mnc}`;
         }
@@ -187,6 +194,11 @@ export const Overview: React.FC = () => {
         ) {
           current.sip_accounts = [{ ...current.sip_accounts[0], username: res.card.imsi }];
         }
+      }
+      if (!current.iccid?.trim() || !current.imsi?.trim()) {
+        setErrMsg(t('overview.err.simIdentityRequired'));
+        setSaving(false);
+        return;
       }
       const existingSIPAccounts = current.id
         ? lines.find((line) => line.id === current.id)?.sip_accounts || []
@@ -309,6 +321,13 @@ export const Overview: React.FC = () => {
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
             {cards.map((card) => {
               const bound = lines.find((l) => card.iccid && l.iccid === card.iccid);
+              const hasSimIdentity = Boolean(
+                card.present && ((card.iccid?.trim() && card.imsi?.trim()) || card.pin_enabled),
+              );
+              const hasCardChip = Boolean(
+                card.present && (hasSimIdentity || card.atr_hex || card.iccid?.trim() || card.imsi?.trim()),
+              );
+              const canOpenModal = Boolean(card.present && (bound || hasSimIdentity));
               return (
                 <div
                   key={card.reader_id}
@@ -324,16 +343,22 @@ export const Overview: React.FC = () => {
                       </div>
                       <span
                         className={`px-2 py-0.5 text-[11px] rounded-full border ${
-                          card.present
+                          hasSimIdentity
                             ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
-                            : 'bg-slate-800 text-slate-400 border-slate-700'
+                            : hasCardChip
+                              ? 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+                              : 'bg-slate-800 text-slate-400 border-slate-700'
                         }`}
                       >
-                        {card.present ? t('overview.present') : t('overview.emptySlot')}
+                        {hasSimIdentity
+                          ? t('overview.present')
+                          : hasCardChip
+                            ? t('overview.noValidSim')
+                            : t('overview.emptySlot')}
                       </span>
                     </div>
 
-                    {card.present && (
+                    {hasCardChip && (
                       <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-800/80 text-xs">
                         <div>
                           <span className="text-slate-500">ICCID:</span>
@@ -370,19 +395,22 @@ export const Overview: React.FC = () => {
                     )}
                   </div>
 
-                  {card.present && (
+                  {hasCardChip && (
                     <div className="flex items-center justify-between pt-2 border-t border-slate-800/80">
                       {bound ? (
                         <span className="text-xs text-indigo-400 flex items-center gap-1">
                           <CheckCircle2 className="w-3.5 h-3.5" />{' '}
                           {t('overview.bound', { id: bound.id, name: bound.name })}
                         </span>
+                      ) : !hasSimIdentity ? (
+                        <span className="text-xs text-slate-400">{t('overview.unusableSim')}</span>
                       ) : (
                         <span className="text-xs text-amber-300">{t('overview.unprovisioned')}</span>
                       )}
                       <button
                         onClick={() => openProvisionModal(card)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white transition"
+                        disabled={!canOpenModal}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-indigo-600 text-xs font-medium text-white transition"
                       >
                         <PlusCircle className="w-3.5 h-3.5" />
                         {bound ? t('overview.editConfig') : t('overview.provision')}

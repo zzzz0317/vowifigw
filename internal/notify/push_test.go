@@ -204,6 +204,7 @@ func TestTelegramDisconnectRepeatAndRecoveryAlerts(t *testing.T) {
 		ID:          "1",
 		Name:        "giffgaff <UK>",
 		Enabled:     true,
+		ICCID:       "8944100000000000001",
 		IMSI:        "234101234567890",
 		MSISDN:      "+447700900123",
 		SIPAccounts: []config.SIPAccount{{Username: "sim1", Password: "secret-password-1"}},
@@ -371,6 +372,7 @@ func TestManualReconnectDoesNotAlertAndNeverFormatsDownOK(t *testing.T) {
 		ID:          "1",
 		Name:        "giffgaff",
 		Enabled:     true,
+		ICCID:       "8944100000000000001",
 		IMSI:        "234101234567890",
 		SIPAccounts: []config.SIPAccount{{Username: "sim1", Password: "secret-password-1"}},
 	}); err != nil {
@@ -423,6 +425,7 @@ func TestStartupNotificationAndGraceWindow(t *testing.T) {
 		ID:          "1",
 		Name:        "SIM 234-10",
 		Enabled:     true,
+		ICCID:       "8944100000000000001",
 		IMSI:        "234101234567890",
 		MSISDN:      "+447700900123",
 		SIPAccounts: []config.SIPAccount{{Username: "sim1", Password: "secret-password-1"}},
@@ -433,6 +436,7 @@ func TestStartupNotificationAndGraceWindow(t *testing.T) {
 		ID:          "2",
 		Name:        "Disabled SIM",
 		Enabled:     false,
+		ICCID:       "8944100000000000002",
 		IMSI:        "234101234567891",
 		SIPAccounts: []config.SIPAccount{{Username: "sim2", Password: "secret-password-2"}},
 	}); err != nil {

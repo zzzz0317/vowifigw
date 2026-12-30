@@ -139,6 +139,7 @@ func TestProxySettingsSecretMaskingAndTestEndpoint(t *testing.T) {
 		"id":              "1",
 		"name":            "Telus",
 		"enabled":         false,
+		"iccid":           "8930222000000000001",
 		"imsi":            "302220123456789",
 		"mcc":             "302",
 		"mnc":             "220",

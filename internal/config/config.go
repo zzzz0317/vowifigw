@@ -21,6 +21,9 @@ import (
 // ErrInvalidSIPAccount marks a SIP account configuration rejected by policy.
 var ErrInvalidSIPAccount = errors.New("config: invalid SIP account")
 
+// ErrInvalidLineIdentity marks a SIM line configuration missing required ICCID or IMSI identity.
+var ErrInvalidLineIdentity = errors.New("config: invalid SIM line identity")
+
 // DefaultTelegramAPIURL is the public Telegram Bot API base URL.
 const DefaultTelegramAPIURL = "https://api.telegram.org"
 
@@ -650,6 +653,8 @@ func ResolveLineSOCKS5(global EPDGConfig, line LineConfig) (*SOCKS5Config, error
 
 // NormalizeLine fills derived 3GPP defaults (IMEISV, APN, IDr, CPMode, WebRTC credentials).
 func NormalizeLine(l *LineConfig) {
+	l.ICCID = strings.TrimSpace(l.ICCID)
+	l.IMSI = strings.TrimSpace(l.IMSI)
 	if l.APN == "" {
 		l.APN = "ims"
 	}
@@ -708,6 +713,23 @@ func NormalizeLine(l *LineConfig) {
 		l.SIPAccounts[i].HasPassword = l.SIPAccounts[i].Password != ""
 	}
 	l.HasPIN = l.PIN != ""
+}
+
+// ValidateLineIdentity enforces that a provisioned SIM line has both non-empty
+// ICCID and IMSI values so empty or cardless configurations can never be created or saved.
+func ValidateLineIdentity(line LineConfig) error {
+	iccid := strings.TrimSpace(line.ICCID)
+	imsi := strings.TrimSpace(line.IMSI)
+	if iccid == "" && imsi == "" {
+		return fmt.Errorf("%w: iccid and imsi cannot be empty", ErrInvalidLineIdentity)
+	}
+	if iccid == "" {
+		return fmt.Errorf("%w: iccid cannot be empty", ErrInvalidLineIdentity)
+	}
+	if imsi == "" {
+		return fmt.Errorf("%w: imsi cannot be empty", ErrInvalidLineIdentity)
+	}
+	return nil
 }
 
 // ValidateSIPAccounts enforces that every exposed local SIP account has both
@@ -873,6 +895,12 @@ func (m *Manager) Snapshot() Config {
 func (m *Manager) UpsertLine(line LineConfig) (LineConfig, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	line.ICCID = strings.TrimSpace(line.ICCID)
+	line.IMSI = strings.TrimSpace(line.IMSI)
+	if err := ValidateLineIdentity(line); err != nil {
+		return LineConfig{}, err
+	}
 
 	for i := range line.SIPAccounts {
 		line.SIPAccounts[i].Username = strings.TrimSpace(line.SIPAccounts[i].Username)

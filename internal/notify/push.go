@@ -114,7 +114,7 @@ func (d *Dispatcher) NotifyStartup(grace time.Duration) {
 	snap := d.cfgMgr.Snapshot()
 	tg := snap.Notifications.Telegram
 	lang := config.NormalizeLanguage(snap.Language)
-	alertsOn := telegramAlertsActive(tg)
+	targets := resolveGlobalTelegramAlertTarget(tg)
 
 	var enabledLines []config.LineConfig
 	for _, l := range snap.Lines {
@@ -133,8 +133,8 @@ func (d *Dispatcher) NotifyStartup(grace time.Duration) {
 	}
 	d.alertMu.Unlock()
 
-	if alertsOn {
-		d.dispatchHTML(tg, formatStartupMessage(lang, enabledLines))
+	if len(targets) > 0 {
+		d.dispatchHTMLTargets(targets, formatStartupMessage(lang, enabledLines))
 	}
 }
 
@@ -153,8 +153,35 @@ func (d *Dispatcher) dispatchHTML(tg config.TelegramConfig, htmlText string) {
 	go d.postTelegramHTML(tg, htmlText)
 }
 
-func telegramAlertsActive(tg config.TelegramConfig) bool {
-	return tg.Enabled && tg.DisconnectAlert && tg.BotToken != "" && tg.ChatID != ""
+func (d *Dispatcher) dispatchHTMLTargets(targets []config.TelegramConfig, htmlText string) {
+	for _, target := range targets {
+		d.dispatchHTML(target, htmlText)
+	}
+}
+
+func resolveGlobalTelegramAlertTarget(tg config.TelegramConfig) []config.TelegramConfig {
+	if !tg.Enabled || !tg.DisconnectAlert {
+		return nil
+	}
+	return config.ResolveLineTelegramTargets(tg, config.LineTelegramConfig{}, config.NotifyTargetGlobal)
+}
+
+func resolveLineAlertTargets(snap config.Config, lineID string, fallbackLine *config.LineConfig) []config.TelegramConfig {
+	tg := snap.Notifications.Telegram
+	if !tg.Enabled || !tg.DisconnectAlert {
+		return nil
+	}
+	if lineID != "" {
+		for _, l := range snap.Lines {
+			if l.ID == lineID {
+				return config.ResolveLineTelegramTargets(tg, l.Notifications.Telegram, l.Notifications.Telegram.AlertMode)
+			}
+		}
+	}
+	if fallbackLine != nil {
+		return config.ResolveLineTelegramTargets(tg, fallbackLine.Notifications.Telegram, fallbackLine.Notifications.Telegram.AlertMode)
+	}
+	return config.ResolveLineTelegramTargets(tg, config.LineTelegramConfig{}, config.NotifyTargetGlobal)
 }
 
 func updateAlertIdentity(ls *lineAlertState, name, imsi, msisdn string) {
@@ -276,7 +303,8 @@ func (d *Dispatcher) ObserveLineStatus(st supervisor.LineStatus) {
 	snap := d.cfgMgr.Snapshot()
 	tg := snap.Notifications.Telegram
 	lang := config.NormalizeLanguage(snap.Language)
-	alertsOn := telegramAlertsActive(tg)
+	targets := resolveLineAlertTargets(snap, st.LineID, nil)
+	alertsOn := len(targets) > 0
 
 	name, imsi, msisdn := st.Name, st.IMSI, st.MSISDN
 	if (name == "" || imsi == "" || msisdn == "") && st.LineID != "" {
@@ -340,7 +368,7 @@ func (d *Dispatcher) ObserveLineStatus(st supervisor.LineStatus) {
 		}
 		d.alertMu.Unlock()
 		if msgToSend != "" {
-			d.dispatchHTML(tg, msgToSend)
+			d.dispatchHTMLTargets(targets, msgToSend)
 		}
 		return
 	}
@@ -395,7 +423,7 @@ func (d *Dispatcher) ObserveLineStatus(st supervisor.LineStatus) {
 	d.alertMu.Unlock()
 
 	if msgToSend != "" {
-		d.dispatchHTML(tg, msgToSend)
+		d.dispatchHTMLTargets(targets, msgToSend)
 	}
 }
 
@@ -408,13 +436,16 @@ func (d *Dispatcher) CheckPendingAlerts() {
 	snap := d.cfgMgr.Snapshot()
 	tg := snap.Notifications.Telegram
 	lang := config.NormalizeLanguage(snap.Language)
-	alertsOn := telegramAlertsActive(tg)
-	validLines := make(map[string]struct{}, len(snap.Lines))
+	linesByID := make(map[string]config.LineConfig, len(snap.Lines))
 	for _, l := range snap.Lines {
-		validLines[l.ID] = struct{}{}
+		linesByID[l.ID] = l
 	}
 
-	var pending []string
+	type pendingDispatch struct {
+		targets []config.TelegramConfig
+		msg     string
+	}
+	var pending []pendingDispatch
 	d.alertMu.Lock()
 	if d.ctx != nil && d.ctx.Err() != nil {
 		d.alertMu.Unlock()
@@ -424,29 +455,40 @@ func (d *Dispatcher) CheckPendingAlerts() {
 	inGrace := d.inStartupGraceLocked(now)
 	repeatInterval := time.Duration(tg.AlertRepeatIntervalSec) * time.Second
 	for id, ls := range d.lineAlerts {
-		if _, ok := validLines[id]; !ok {
+		lineCfg, ok := linesByID[id]
+		if !ok {
 			delete(d.lineAlerts, id)
 			continue
 		}
-		if !ls.incidentActive || !alertsOn || inGrace {
+		var targets []config.TelegramConfig
+		if tg.Enabled && tg.DisconnectAlert {
+			targets = config.ResolveLineTelegramTargets(tg, lineCfg.Notifications.Telegram, lineCfg.Notifications.Telegram.AlertMode)
+		}
+		if !ls.incidentActive || len(targets) == 0 || inGrace {
 			continue
 		}
 		if !ls.alertSent {
 			ls.alertSent = true
 			ls.lastAlertAt = now
-			pending = append(pending, formatAlertMessage("alert", lang, ls, 0))
+			pending = append(pending, pendingDispatch{
+				targets: targets,
+				msg:     formatAlertMessage("alert", lang, ls, 0),
+			})
 			continue
 		}
 		if tg.AlertRepeatIntervalSec > 0 && now.Sub(ls.lastAlertAt) >= repeatInterval {
 			downtime := max(time.Duration(0), now.Sub(ls.incidentStartedAt))
 			ls.lastAlertAt = now
-			pending = append(pending, formatAlertMessage("repeat", lang, ls, downtime))
+			pending = append(pending, pendingDispatch{
+				targets: targets,
+				msg:     formatAlertMessage("repeat", lang, ls, downtime),
+			})
 		}
 	}
 	d.alertMu.Unlock()
 
-	for _, msg := range pending {
-		d.dispatchHTML(tg, msg)
+	for _, item := range pending {
+		d.dispatchHTMLTargets(item.targets, item.msg)
 	}
 }
 
@@ -566,7 +608,16 @@ func (d *Dispatcher) NotifyAPISMSFailure(info APISMSFailureAlert) {
 	}
 	snap := d.cfgMgr.Snapshot()
 	tg := snap.Notifications.Telegram
-	if !telegramAlertsActive(tg) {
+	if !tg.Enabled || !tg.DisconnectAlert {
+		return
+	}
+	var targets []config.TelegramConfig
+	if info.Line != nil {
+		targets = resolveLineAlertTargets(snap, info.Line.ID, info.Line)
+	} else {
+		targets = resolveGlobalTelegramAlertTarget(tg)
+	}
+	if len(targets) == 0 {
 		return
 	}
 	lang := config.NormalizeLanguage(snap.Language)
@@ -578,10 +629,15 @@ func (d *Dispatcher) NotifyAPISMSFailure(info APISMSFailureAlert) {
 		return
 	}
 
-	d.dispatchHTML(tg, formatAPISMSFailureMessage(lang, info))
+	d.dispatchHTMLTargets(targets, formatAPISMSFailureMessage(lang, info))
 }
 
 func (d *Dispatcher) NotifyIncomingSMS(line config.LineConfig, sender, body string) {
+	if d.cfgMgr != nil && line.ID != "" {
+		if fresh, ok := d.cfgMgr.GetLine(line.ID); ok {
+			line = fresh
+		}
+	}
 	nc := d.cfgMgr.Snapshot().Notifications
 	if nc.Webhook.Enabled && nc.Webhook.IncomingSMS && nc.Webhook.URL != "" {
 		go d.postWebhook(nc.Webhook.URL, nc.Webhook.Secret, map[string]any{
@@ -595,17 +651,27 @@ func (d *Dispatcher) NotifyIncomingSMS(line config.LineConfig, sender, body stri
 			"ts":      time.Now().UTC(),
 		})
 	}
-	if nc.Telegram.Enabled && nc.Telegram.IncomingSMS && nc.Telegram.BotToken != "" && nc.Telegram.ChatID != "" {
-		lineTag := line.Name
-		if line.MSISDN != "" {
-			lineTag += " (" + line.MSISDN + ")"
+	if nc.Telegram.Enabled && nc.Telegram.IncomingSMS {
+		targets := config.ResolveLineTelegramTargets(nc.Telegram, line.Notifications.Telegram, line.Notifications.Telegram.PushMode)
+		if len(targets) > 0 {
+			lineTag := line.Name
+			if line.MSISDN != "" {
+				lineTag += " (" + line.MSISDN + ")"
+			}
+			text := fmt.Sprintf("📩 *New VoWiFi SMS*\n*Line:* `%s`\n*From:* `%s`\n\n%s", lineTag, sender, body)
+			for _, target := range targets {
+				go d.postTelegram(target, text)
+			}
 		}
-		text := fmt.Sprintf("📩 *New VoWiFi SMS*\n*Line:* `%s`\n*From:* `%s`\n\n%s", lineTag, sender, body)
-		go d.postTelegram(nc.Telegram, text)
 	}
 }
 
 func (d *Dispatcher) NotifyIncomingCall(line config.LineConfig, caller string) {
+	if d.cfgMgr != nil && line.ID != "" {
+		if fresh, ok := d.cfgMgr.GetLine(line.ID); ok {
+			line = fresh
+		}
+	}
 	nc := d.cfgMgr.Snapshot().Notifications
 	if nc.Webhook.Enabled && nc.Webhook.IncomingCall && nc.Webhook.URL != "" {
 		go d.postWebhook(nc.Webhook.URL, nc.Webhook.Secret, map[string]any{
@@ -618,13 +684,18 @@ func (d *Dispatcher) NotifyIncomingCall(line config.LineConfig, caller string) {
 			"ts":      time.Now().UTC(),
 		})
 	}
-	if nc.Telegram.Enabled && nc.Telegram.IncomingCall && nc.Telegram.BotToken != "" && nc.Telegram.ChatID != "" {
-		lineTag := line.Name
-		if line.MSISDN != "" {
-			lineTag += " (" + line.MSISDN + ")"
+	if nc.Telegram.Enabled && nc.Telegram.IncomingCall {
+		targets := config.ResolveLineTelegramTargets(nc.Telegram, line.Notifications.Telegram, line.Notifications.Telegram.PushMode)
+		if len(targets) > 0 {
+			lineTag := line.Name
+			if line.MSISDN != "" {
+				lineTag += " (" + line.MSISDN + ")"
+			}
+			text := fmt.Sprintf("📞 *Incoming VoWiFi Call*\n*Line:* `%s`\n*Caller:* `%s`", lineTag, caller)
+			for _, target := range targets {
+				go d.postTelegram(target, text)
+			}
 		}
-		text := fmt.Sprintf("📞 *Incoming VoWiFi Call*\n*Line:* `%s`\n*Caller:* `%s`", lineTag, caller)
-		go d.postTelegram(nc.Telegram, text)
 	}
 }
 

@@ -470,6 +470,12 @@ export const SettingsView: React.FC = () => {
       .getState()
       .setDefaultUserAgent(next.sip?.default_user_agent || DEFAULT_SIP_USER_AGENT);
     useGatewayStore.getState().setGlobalSocks5(next.epdg.socks5);
+    useGatewayStore.getState().setGlobalTelegram({
+      enabled: Boolean(next.notifications.telegram.enabled),
+      has_token: Boolean(next.notifications.telegram.has_token),
+      chat_id: String(next.notifications.telegram.chat_id || ''),
+      disconnect_alert: Boolean(next.notifications.telegram.disconnect_alert),
+    });
     const nextLanguage = normalizeLanguage(next.language);
     if (nextLanguage !== useGatewayStore.getState().language) {
       useGatewayStore.getState().setLanguage(nextLanguage);

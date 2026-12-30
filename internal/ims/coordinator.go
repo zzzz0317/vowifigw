@@ -100,6 +100,11 @@ func (c *Coordinator) OnTunnelUp(
 		Auth:      auth,
 		Logger:    uaLogger,
 		OnRegistered: func(learnedMSISDN string) {
+			if c.cfgMgr != nil {
+				if fresh, ok := c.cfgMgr.GetLine(line.ID); ok {
+					line = fresh
+				}
+			}
 			if learnedMSISDN != "" && learnedMSISDN != line.MSISDN {
 				line.MSISDN = learnedMSISDN
 				_, _ = c.cfgMgr.UpsertLine(line)

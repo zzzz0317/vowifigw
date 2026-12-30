@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
 import {
+  Bell,
+  Bot,
   Cpu,
   Globe,
   Loader2,
@@ -16,7 +18,15 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiFetch, useGatewayStore } from '../store/useGatewayStore';
-import type { LineConfig, ProxyMode, ProxyTestResult, SIMIdentity, SOCKS5Config } from '../types';
+import type {
+  LineConfig,
+  LineTelegramConfig,
+  NotifyTargetMode,
+  ProxyMode,
+  ProxyTestResult,
+  SIMIdentity,
+  SOCKS5Config,
+} from '../types';
 import {
   DEFAULT_SIP_USER_AGENT,
   DEVICE_PROFILE_PRESETS,
@@ -48,6 +58,13 @@ const DEFAULT_LINE_SOCKS5: SOCKS5Config = {
   ip_family: 'prefer_ipv4',
 };
 
+const DEFAULT_LINE_TELEGRAM: LineTelegramConfig = {
+  push_mode: 'global',
+  alert_mode: 'global',
+  has_token: false,
+  chat_id: '',
+};
+
 function computeEPDGFQDN(ed: Partial<LineConfig>): string {
   const override = (ed.epdg_override || '').trim();
   if (override) return override;
@@ -59,13 +76,15 @@ function computeEPDGFQDN(ed: Partial<LineConfig>): string {
 
 export const Overview: React.FC = () => {
   const t = useT();
-  const { cards, lines, defaultUserAgent, globalSocks5, refreshAll } = useGatewayStore();
+  const { cards, lines, defaultUserAgent, globalSocks5, globalTelegram, refreshAll } = useGatewayStore();
   const [scanning, setScanning] = useState(false);
   const [editing, setEditing] = useState<Partial<LineConfig> & { pin?: string; reader_id?: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [errMsg, setErrMsg] = useState('');
   const [socks5Password, setSocks5Password] = useState('');
   const [clearSocks5Password, setClearSocks5Password] = useState(false);
+  const [lineBotToken, setLineBotToken] = useState('');
+  const [clearLineBotToken, setClearLineBotToken] = useState(false);
   const [testingProxy, setTestingProxy] = useState(false);
   const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | null>(null);
   const [sipPassFocused, setSipPassFocused] = useState(false);
@@ -73,6 +92,8 @@ export const Overview: React.FC = () => {
   const resetProxyModalState = () => {
     setSocks5Password('');
     setClearSocks5Password(false);
+    setLineBotToken('');
+    setClearLineBotToken(false);
     setTestingProxy(false);
     setProxyTestResult(null);
     setSipPassFocused(false);
@@ -123,6 +144,10 @@ export const Overview: React.FC = () => {
         ...existing,
         proxy_mode: existing.proxy_mode || 'inherit',
         socks5: { ...DEFAULT_LINE_SOCKS5, ...(existing.socks5 || {}) },
+        notifications: {
+          ...(existing.notifications || {}),
+          telegram: { ...DEFAULT_LINE_TELEGRAM, ...(existing.notifications?.telegram || {}) },
+        },
         pin: '',
       });
       return;
@@ -145,6 +170,7 @@ export const Overview: React.FC = () => {
       user_agent: dev.user_agent,
       proxy_mode: 'inherit',
       socks5: { ...DEFAULT_LINE_SOCKS5 },
+      notifications: { telegram: { ...DEFAULT_LINE_TELEGRAM } },
       apn: 'ims',
       idr_mode: 'apn',
       cp_mode: 'auto',
@@ -216,6 +242,7 @@ export const Overview: React.FC = () => {
         return;
       }
       const shouldAutoStart = !current.id || current.enabled !== false;
+      const lineTg = { ...DEFAULT_LINE_TELEGRAM, ...(current.notifications?.telegram || {}) };
       await apiFetch('/api/lines', {
         method: 'POST',
         body: JSON.stringify({
@@ -224,6 +251,16 @@ export const Overview: React.FC = () => {
           auto_start: shouldAutoStart,
           socks5_password: socks5Password,
           clear_socks5_password: clearSocks5Password,
+          notifications: {
+            ...(current.notifications || {}),
+            telegram: {
+              push_mode: lineTg.push_mode || 'global',
+              alert_mode: lineTg.alert_mode || 'global',
+              chat_id: (lineTg.chat_id || '').trim(),
+              bot_token: clearLineBotToken ? '' : lineBotToken.trim(),
+              clear_token: clearLineBotToken,
+            },
+          },
         }),
       });
       setEditing(null);
@@ -580,6 +617,10 @@ export const Overview: React.FC = () => {
                             ...line,
                             proxy_mode: line.proxy_mode || 'inherit',
                             socks5: { ...DEFAULT_LINE_SOCKS5, ...(line.socks5 || {}) },
+                            notifications: {
+                              ...(line.notifications || {}),
+                              telegram: { ...DEFAULT_LINE_TELEGRAM, ...(line.notifications?.telegram || {}) },
+                            },
                             pin: '',
                           });
                         }}
@@ -986,6 +1027,175 @@ export const Overview: React.FC = () => {
                     </div>
                   </div>
                 )}
+              </div>
+
+              <div className="col-span-2 pt-3 mt-1 border-t border-slate-800 space-y-3">
+                <label className="text-slate-200 font-medium flex items-center gap-1.5">
+                  <Bell className="w-4 h-4 text-indigo-400" />
+                  {t('overview.modal.notifySection')}
+                </label>
+
+                {(() => {
+                  const lineTg: LineTelegramConfig = {
+                    ...DEFAULT_LINE_TELEGRAM,
+                    ...(editing.notifications?.telegram || {}),
+                  };
+                  const updateLineTelegram = (patch: Partial<LineTelegramConfig>) =>
+                    setEditing({
+                      ...editing,
+                      notifications: {
+                        ...(editing.notifications || {}),
+                        telegram: { ...lineTg, ...patch },
+                      },
+                    });
+                  const pushMode: NotifyTargetMode = lineTg.push_mode || 'global';
+                  const alertMode: NotifyTargetMode = lineTg.alert_mode || 'global';
+                  const usesDedicatedTarget =
+                    pushMode === 'custom' ||
+                    pushMode === 'both' ||
+                    alertMode === 'custom' ||
+                    alertMode === 'both';
+                  const hasEffectiveLineToken =
+                    lineBotToken.trim().length > 0 ||
+                    (Boolean(lineTg.has_token) && !clearLineBotToken);
+                  const hasEffectiveLineChatId = (lineTg.chat_id || '').trim().length > 0;
+                  const showEmptyCustomWarning =
+                    usesDedicatedTarget && !hasEffectiveLineToken && !hasEffectiveLineChatId;
+                  const showGlobalDisabledHint =
+                    !globalTelegram.enabled && (pushMode !== 'off' || alertMode !== 'off');
+                  const showAlertMasterOffHint =
+                    globalTelegram.enabled && !globalTelegram.disconnect_alert && alertMode !== 'off';
+
+                  return (
+                    <div className="rounded-xl border border-slate-800 bg-slate-950/40 p-3.5 space-y-3">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                        <Bot className="w-4 h-4 text-sky-400" />
+                        {t('overview.modal.telegramTitle')}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="text-slate-400 block mb-1" htmlFor="line-tg-push-mode">
+                            {t('overview.modal.pushTarget')}
+                          </label>
+                          <select
+                            id="line-tg-push-mode"
+                            value={pushMode}
+                            onChange={(e) =>
+                              updateLineTelegram({ push_mode: e.target.value as NotifyTargetMode })
+                            }
+                            className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-slate-100"
+                          >
+                            <option value="global">{t('overview.notifyTarget.global')}</option>
+                            <option value="custom">{t('overview.notifyTarget.custom')}</option>
+                            <option value="both">{t('overview.notifyTarget.both')}</option>
+                            <option value="off">{t('overview.notifyTarget.off')}</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="text-slate-400 block mb-1" htmlFor="line-tg-alert-mode">
+                            {t('overview.modal.alertTarget')}
+                          </label>
+                          <select
+                            id="line-tg-alert-mode"
+                            value={alertMode}
+                            onChange={(e) =>
+                              updateLineTelegram({ alert_mode: e.target.value as NotifyTargetMode })
+                            }
+                            className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-slate-100"
+                          >
+                            <option value="global">{t('overview.notifyTarget.global')}</option>
+                            <option value="custom">{t('overview.notifyTarget.custom')}</option>
+                            <option value="both">{t('overview.notifyTarget.both')}</option>
+                            <option value="off">{t('overview.notifyTarget.off')}</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="text-slate-400" htmlFor="line-tg-bot-token">
+                              {t('settings.botToken')}
+                            </label>
+                            {lineTg.has_token && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setClearLineBotToken(!clearLineBotToken);
+                                  if (!clearLineBotToken) setLineBotToken('');
+                                }}
+                                className={`text-[11px] transition ${
+                                  clearLineBotToken
+                                    ? 'text-amber-300'
+                                    : 'text-slate-400 hover:text-rose-300'
+                                }`}
+                              >
+                                {clearLineBotToken
+                                  ? t('settings.cancelClearToken')
+                                  : t('settings.clearToken')}
+                              </button>
+                            )}
+                          </div>
+                          <input
+                            id="line-tg-bot-token"
+                            type="password"
+                            value={lineBotToken}
+                            disabled={clearLineBotToken}
+                            autoComplete="new-password"
+                            onChange={(e) => {
+                              setLineBotToken(e.target.value);
+                              if (clearLineBotToken) setClearLineBotToken(false);
+                            }}
+                            placeholder={
+                              clearLineBotToken
+                                ? t('settings.tokenClearOnSave')
+                                : lineTg.has_token
+                                  ? t('settings.savedKeep')
+                                  : t('settings.botToken')
+                            }
+                            className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100 disabled:opacity-50"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-slate-400 block mb-1" htmlFor="line-tg-chat-id">
+                            {t('settings.telegramChatId')}
+                          </label>
+                          <input
+                            id="line-tg-chat-id"
+                            value={lineTg.chat_id || ''}
+                            onChange={(e) => updateLineTelegram({ chat_id: e.target.value })}
+                            placeholder="Chat ID"
+                            className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100"
+                          />
+                        </div>
+                      </div>
+
+                      <p className="text-[11px] text-slate-500">
+                        {t('overview.modal.telegramFallbackHint')}
+                      </p>
+
+                      {showEmptyCustomWarning && (
+                        <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-200">
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                          <span>{t('overview.modal.telegramEmptyCustomWarn')}</span>
+                        </div>
+                      )}
+
+                      {showGlobalDisabledHint ? (
+                        <p className="text-[11px] text-amber-300">
+                          {t('overview.modal.telegramGlobalDisabledHint')}
+                        </p>
+                      ) : (
+                        showAlertMasterOffHint && (
+                          <p className="text-[11px] text-amber-300">
+                            {t('overview.modal.telegramAlertMasterOffHint')}
+                          </p>
+                        )
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             </div>
 

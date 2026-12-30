@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import type {
   ActiveCall,
   CallRecord,
+  GlobalTelegramSummary,
   LineConfig,
   LineStatus,
   LogEntry,
@@ -40,6 +41,7 @@ interface GatewayState {
   activeCalls: ActiveCall[];
   defaultUserAgent: string;
   globalSocks5: SOCKS5Config;
+  globalTelegram: GlobalTelegramSummary;
   language: Language;
 
   setActiveTab: (t: TabKey) => void;
@@ -59,6 +61,7 @@ interface GatewayState {
   applyActiveCalls: (list: ActiveCall[]) => void;
   setDefaultUserAgent: (ua: string) => void;
   setGlobalSocks5: (cfg: SOCKS5Config) => void;
+  setGlobalTelegram: (cfg: GlobalTelegramSummary) => void;
   setLanguage: (language: Language) => void;
 
   checkSession: () => Promise<void>;
@@ -160,6 +163,7 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
   activeCalls: [],
   defaultUserAgent: 'iOS/26.6 iPhone',
   globalSocks5: { enabled: false, address: '', ip_family: 'prefer_ipv4' },
+  globalTelegram: { enabled: false, has_token: false, chat_id: '', disconnect_alert: true },
   language: DEFAULT_LANGUAGE,
 
   setActiveTab: (activeTab) => set({ activeTab }),
@@ -279,6 +283,7 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
     }),
   setDefaultUserAgent: (defaultUserAgent) => set({ defaultUserAgent }),
   setGlobalSocks5: (globalSocks5) => set({ globalSocks5 }),
+  setGlobalTelegram: (globalTelegram) => set({ globalTelegram }),
   setLanguage: (language) => set({ language }),
 
   checkSession: async () => {
@@ -396,6 +401,9 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
           language?: string;
           sip?: { default_user_agent?: string };
           epdg?: { socks5?: SOCKS5Config };
+          notifications?: {
+            telegram?: Partial<GlobalTelegramSummary>;
+          };
         };
       }>('/api/settings').catch(() => ({
         settings: undefined,
@@ -409,6 +417,17 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
       calls: cData.calls || [],
       defaultUserAgent: sData.settings?.sip?.default_user_agent || get().defaultUserAgent,
       globalSocks5: sData.settings?.epdg?.socks5 || get().globalSocks5,
+      globalTelegram: sData.settings?.notifications?.telegram
+        ? {
+            enabled: Boolean(sData.settings.notifications.telegram.enabled),
+            has_token: Boolean(sData.settings.notifications.telegram.has_token),
+            chat_id: String(sData.settings.notifications.telegram.chat_id || ''),
+            disconnect_alert:
+              typeof sData.settings.notifications.telegram.disconnect_alert === 'boolean'
+                ? sData.settings.notifications.telegram.disconnect_alert
+                : true,
+          }
+        : get().globalTelegram,
       language: sData.settings?.language
         ? normalizeLanguage(sData.settings.language)
         : get().language,

@@ -34,6 +34,32 @@ const DefaultTelegramAlertRepeatSec = 1800
 // DefaultLanguage is the default console/API language when none is configured.
 const DefaultLanguage = "en"
 
+// NotifyTargetMode values control whether per-line notifications/alerts go to
+// the global default target, the line's dedicated target, both, or neither.
+const (
+	NotifyTargetGlobal = "global"
+	NotifyTargetCustom = "custom"
+	NotifyTargetBoth   = "both"
+	NotifyTargetOff    = "off"
+)
+
+// NormalizeNotifyTargetMode canonicalizes a per-line notification target mode.
+// Empty or unrecognized values fall back to NotifyTargetGlobal.
+func NormalizeNotifyTargetMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case NotifyTargetGlobal:
+		return NotifyTargetGlobal
+	case NotifyTargetCustom:
+		return NotifyTargetCustom
+	case NotifyTargetBoth:
+		return NotifyTargetBoth
+	case NotifyTargetOff:
+		return NotifyTargetOff
+	default:
+		return NotifyTargetGlobal
+	}
+}
+
 // Config represents the global gateway configuration and provisioned SIM lines.
 type Config struct {
 	Language      string              `yaml:"language" json:"language"`
@@ -223,37 +249,66 @@ type LoggingConfig struct {
 	IKETrace       bool   `yaml:"ike_trace" json:"ike_trace"`
 }
 
+type LineNotificationsConfig struct {
+	Telegram LineTelegramConfig `yaml:"telegram,omitempty" json:"telegram"`
+}
+
+type LineTelegramConfig struct {
+	PushMode   string `yaml:"push_mode,omitempty" json:"push_mode"`
+	AlertMode  string `yaml:"alert_mode,omitempty" json:"alert_mode"`
+	BotToken   string `yaml:"bot_token,omitempty" json:"bot_token"`
+	HasToken   bool   `yaml:"-" json:"has_token"`
+	ClearToken bool   `yaml:"-" json:"clear_token"`
+	ChatID     string `yaml:"chat_id,omitempty" json:"chat_id"`
+}
+
+// MarshalJSON keeps the per-line Telegram bot token write-only in API responses.
+func (t LineTelegramConfig) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		PushMode  string `json:"push_mode"`
+		AlertMode string `json:"alert_mode"`
+		HasToken  bool   `json:"has_token"`
+		ChatID    string `json:"chat_id"`
+	}{
+		PushMode:  NormalizeNotifyTargetMode(t.PushMode),
+		AlertMode: NormalizeNotifyTargetMode(t.AlertMode),
+		HasToken:  t.HasToken || strings.TrimSpace(t.BotToken) != "",
+		ChatID:    t.ChatID,
+	})
+}
+
 // LineConfig represents a provisioned SIM card / VoWiFi line.
 // Keyed primarily by ID and bound strongly to ICCID + physical USB port path.
 type LineConfig struct {
-	ID            string          `yaml:"id" json:"id"`
-	Name          string          `yaml:"name" json:"name"`
-	Enabled       bool            `yaml:"enabled" json:"enabled"`
-	ICCID         string          `yaml:"iccid" json:"iccid"`                     // Primary card identity (readable before PIN)
-	IMSI          string          `yaml:"imsi" json:"imsi"`                       // 15-digit IMSI
-	MCC           string          `yaml:"mcc" json:"mcc"`                         // 3-digit MCC
-	MNC           string          `yaml:"mnc" json:"mnc"`                         // 2 or 3-digit MNC
-	USBPortPath   string          `yaml:"usb_port_path" json:"usb_port_path"`     // Physical topology e.g. "1-2.1"
-	ReaderName    string          `yaml:"reader_name" json:"reader_name"`         // Informational / PCSC fallback
-	PIN           string          `yaml:"pin,omitempty" json:"-"`                 // Never serialized directly to public JSON
-	HasPIN        bool            `yaml:"-" json:"has_pin"`                       // Populated for UI
-	IMEI          string          `yaml:"imei" json:"imei"`                       // 15-digit IMEI
-	IMEISV        string          `yaml:"imeisv" json:"imeisv"`                   // 16-digit IMEISV for DEVICE_IDENTITY
-	UserAgent     string          `yaml:"user_agent,omitempty" json:"user_agent"` // Optional per-line IMS SIP User-Agent; empty uses global sip.default_user_agent
-	MSISDN        string          `yaml:"msisdn" json:"msisdn"`                   // Learned from P-Associated-URI or user-set
-	SMSC          string          `yaml:"smsc" json:"smsc"`                       // Read from EF_SMSP or user-set
-	EPDGOverride  string          `yaml:"epdg_override" json:"epdg_override"`     // Optional custom ePDG FQDN/IP
-	ProxyMode     string          `yaml:"proxy_mode,omitempty" json:"proxy_mode"` // "inherit" (default) | "direct" | "custom"
-	SOCKS5        SOCKS5Config    `yaml:"socks5,omitempty" json:"socks5"`
-	APN           string          `yaml:"apn" json:"apn"`                       // Default "ims"
-	IDrMode       string          `yaml:"idr_mode" json:"idr_mode"`             // "apn" (default) | "fqdn"
-	CPMode        string          `yaml:"cp_mode" json:"cp_mode"`               // "auto" (default) | "v6" | "v4" | "dual"
-	UseReauthID   bool            `yaml:"use_reauth_id" json:"use_reauth_id"`   // RFC 4187 fast reauth
-	PANIConfig    PANIConfig      `yaml:"pani" json:"pani"`                     // P-Access-Network-Info settings
-	DedicatedPort int             `yaml:"dedicated_port" json:"dedicated_port"` // Optional per-line SIP UDP port (e.g. 5060, 5070)
-	SIPAccounts   []SIPAccount    `yaml:"sip_accounts" json:"sip_accounts"`     // External SIP client credentials
-	WebRTC        WebRTCLineSetup `yaml:"webrtc" json:"webrtc"`                 // Built-in browser softphone credentials
-	SoftUSIM      *SoftUSIMKeys   `yaml:"soft_usim,omitempty" json:"-"`         // Optional software Milenage keys for testing/virtual SIM
+	ID            string                  `yaml:"id" json:"id"`
+	Name          string                  `yaml:"name" json:"name"`
+	Enabled       bool                    `yaml:"enabled" json:"enabled"`
+	ICCID         string                  `yaml:"iccid" json:"iccid"`                     // Primary card identity (readable before PIN)
+	IMSI          string                  `yaml:"imsi" json:"imsi"`                       // 15-digit IMSI
+	MCC           string                  `yaml:"mcc" json:"mcc"`                         // 3-digit MCC
+	MNC           string                  `yaml:"mnc" json:"mnc"`                         // 2 or 3-digit MNC
+	USBPortPath   string                  `yaml:"usb_port_path" json:"usb_port_path"`     // Physical topology e.g. "1-2.1"
+	ReaderName    string                  `yaml:"reader_name" json:"reader_name"`         // Informational / PCSC fallback
+	PIN           string                  `yaml:"pin,omitempty" json:"-"`                 // Never serialized directly to public JSON
+	HasPIN        bool                    `yaml:"-" json:"has_pin"`                       // Populated for UI
+	IMEI          string                  `yaml:"imei" json:"imei"`                       // 15-digit IMEI
+	IMEISV        string                  `yaml:"imeisv" json:"imeisv"`                   // 16-digit IMEISV for DEVICE_IDENTITY
+	UserAgent     string                  `yaml:"user_agent,omitempty" json:"user_agent"` // Optional per-line IMS SIP User-Agent; empty uses global sip.default_user_agent
+	MSISDN        string                  `yaml:"msisdn" json:"msisdn"`                   // Learned from P-Associated-URI or user-set
+	SMSC          string                  `yaml:"smsc" json:"smsc"`                       // Read from EF_SMSP or user-set
+	EPDGOverride  string                  `yaml:"epdg_override" json:"epdg_override"`     // Optional custom ePDG FQDN/IP
+	ProxyMode     string                  `yaml:"proxy_mode,omitempty" json:"proxy_mode"` // "inherit" (default) | "direct" | "custom"
+	SOCKS5        SOCKS5Config            `yaml:"socks5,omitempty" json:"socks5"`
+	Notifications LineNotificationsConfig `yaml:"notifications,omitempty" json:"notifications"`
+	APN           string                  `yaml:"apn" json:"apn"`                       // Default "ims"
+	IDrMode       string                  `yaml:"idr_mode" json:"idr_mode"`             // "apn" (default) | "fqdn"
+	CPMode        string                  `yaml:"cp_mode" json:"cp_mode"`               // "auto" (default) | "v6" | "v4" | "dual"
+	UseReauthID   bool                    `yaml:"use_reauth_id" json:"use_reauth_id"`   // RFC 4187 fast reauth
+	PANIConfig    PANIConfig              `yaml:"pani" json:"pani"`                     // P-Access-Network-Info settings
+	DedicatedPort int                     `yaml:"dedicated_port" json:"dedicated_port"` // Optional per-line SIP UDP port (e.g. 5060, 5070)
+	SIPAccounts   []SIPAccount            `yaml:"sip_accounts" json:"sip_accounts"`     // External SIP client credentials
+	WebRTC        WebRTCLineSetup         `yaml:"webrtc" json:"webrtc"`                 // Built-in browser softphone credentials
+	SoftUSIM      *SoftUSIMKeys           `yaml:"soft_usim,omitempty" json:"-"`         // Optional software Milenage keys for testing/virtual SIM
 }
 
 type PANIConfig struct {
@@ -622,6 +677,57 @@ func normalizeTelegramConfig(t *TelegramConfig) {
 	NormalizeSOCKS5(&t.Proxy)
 }
 
+// ResolveLineTelegramTargets resolves the effective Telegram delivery targets
+// for a line under the specified target mode ("global" | "custom" | "both" | "off").
+// Resolved targets inherit the global APIURL and Proxy settings. When both line
+// BotToken and ChatID are empty, the dedicated target is ignored; when only one
+// is empty, that field falls back to the global value. In "both" mode, identical
+// resolved (BotToken, ChatID) pairs are deduplicated to a single target.
+func ResolveLineTelegramTargets(global TelegramConfig, line LineTelegramConfig, mode string) []TelegramConfig {
+	if !global.Enabled {
+		return nil
+	}
+	normMode := NormalizeNotifyTargetMode(mode)
+	if normMode == NotifyTargetOff {
+		return nil
+	}
+
+	gTok := strings.TrimSpace(global.BotToken)
+	gChat := strings.TrimSpace(global.ChatID)
+	lTok := strings.TrimSpace(line.BotToken)
+	lChat := strings.TrimSpace(line.ChatID)
+
+	makeTarget := func(tok, chat string) TelegramConfig {
+		t := global
+		t.BotToken = tok
+		t.ChatID = chat
+		t.HasToken = tok != ""
+		t.ClearToken = false
+		return t
+	}
+
+	var targets []TelegramConfig
+	if (normMode == NotifyTargetGlobal || normMode == NotifyTargetBoth) && gTok != "" && gChat != "" {
+		targets = append(targets, makeTarget(gTok, gChat))
+	}
+	if (normMode == NotifyTargetCustom || normMode == NotifyTargetBoth) && (lTok != "" || lChat != "") {
+		tok := lTok
+		if tok == "" {
+			tok = gTok
+		}
+		chat := lChat
+		if chat == "" {
+			chat = gChat
+		}
+		if tok != "" && chat != "" {
+			if len(targets) == 0 || targets[0].BotToken != tok || targets[0].ChatID != chat {
+				targets = append(targets, makeTarget(tok, chat))
+			}
+		}
+	}
+	return targets
+}
+
 // ResolveLineSOCKS5 resolves the effective SOCKS5 configuration for a SIM line.
 // It returns (nil, nil) when the line should connect directly, and returns an
 // explicit error (fail-closed) when proxy mode requires SOCKS5 but the address is invalid.
@@ -678,6 +784,11 @@ func NormalizeLine(l *LineConfig) {
 		l.SOCKS5.Enabled = true
 	}
 	NormalizeSOCKS5(&l.SOCKS5)
+	l.Notifications.Telegram.PushMode = NormalizeNotifyTargetMode(l.Notifications.Telegram.PushMode)
+	l.Notifications.Telegram.AlertMode = NormalizeNotifyTargetMode(l.Notifications.Telegram.AlertMode)
+	l.Notifications.Telegram.BotToken = strings.TrimSpace(l.Notifications.Telegram.BotToken)
+	l.Notifications.Telegram.ChatID = strings.TrimSpace(l.Notifications.Telegram.ChatID)
+	l.Notifications.Telegram.HasToken = l.Notifications.Telegram.BotToken != ""
 	l.UserAgent = strings.TrimSpace(l.UserAgent)
 	l.IMEI = DigitsOnly(l.IMEI)
 	rawSV := DigitsOnly(l.IMEISV)
@@ -877,6 +988,7 @@ func (m *Manager) Snapshot() Config {
 	for i, l := range m.cfg.Lines {
 		l.HasPIN = l.PIN != ""
 		l.SOCKS5.HasPassword = l.SOCKS5.Password != ""
+		l.Notifications.Telegram.HasToken = l.Notifications.Telegram.BotToken != ""
 		l.WebRTC.HasPassword = l.WebRTC.Password != ""
 		if len(l.SIPAccounts) > 0 {
 			accts := make([]SIPAccount, len(l.SIPAccounts))
@@ -954,6 +1066,14 @@ func (m *Manager) UpsertLine(line LineConfig) (LineConfig, error) {
 			line.SOCKS5.Password = existing.SOCKS5.Password
 		}
 		line.SOCKS5.ClearPassword = false
+		clearTGToken := line.Notifications.Telegram.ClearToken
+		line.Notifications.Telegram.BotToken = strings.TrimSpace(line.Notifications.Telegram.BotToken)
+		if clearTGToken {
+			line.Notifications.Telegram.BotToken = ""
+		} else if line.Notifications.Telegram.BotToken == "" {
+			line.Notifications.Telegram.BotToken = existing.Notifications.Telegram.BotToken
+		}
+		line.Notifications.Telegram.ClearToken = false
 		NormalizeLine(&line)
 		m.cfg.Lines[idx] = line
 	} else {
@@ -961,6 +1081,10 @@ func (m *Manager) UpsertLine(line LineConfig) (LineConfig, error) {
 			line.SOCKS5.Password = ""
 		}
 		line.SOCKS5.ClearPassword = false
+		if line.Notifications.Telegram.ClearToken {
+			line.Notifications.Telegram.BotToken = ""
+		}
+		line.Notifications.Telegram.ClearToken = false
 		if err := ValidateSIPAccounts(line.SIPAccounts); err != nil {
 			return LineConfig{}, err
 		}
@@ -973,6 +1097,7 @@ func (m *Manager) UpsertLine(line LineConfig) (LineConfig, error) {
 	}
 	line.HasPIN = line.PIN != ""
 	line.SOCKS5.HasPassword = line.SOCKS5.Password != ""
+	line.Notifications.Telegram.HasToken = line.Notifications.Telegram.BotToken != ""
 	return line, nil
 }
 
@@ -1009,6 +1134,7 @@ func (m *Manager) SetLineEnabled(id string, enabled bool) (LineConfig, bool, err
 	l := m.cfg.Lines[idx]
 	l.HasPIN = l.PIN != ""
 	l.SOCKS5.HasPassword = l.SOCKS5.Password != ""
+	l.Notifications.Telegram.HasToken = l.Notifications.Telegram.BotToken != ""
 	return l, true, nil
 }
 
@@ -1023,6 +1149,7 @@ func (m *Manager) GetLine(id string) (LineConfig, bool) {
 	l := m.cfg.Lines[idx]
 	l.HasPIN = l.PIN != ""
 	l.SOCKS5.HasPassword = l.SOCKS5.Password != ""
+	l.Notifications.Telegram.HasToken = l.Notifications.Telegram.BotToken != ""
 	return l, true
 }
 

@@ -587,3 +587,264 @@ func TestNotifyAPISMSFailureReusesDisconnectAlertToggle(t *testing.T) {
 		t.Fatalf("expected alert suppressed when telegram.enabled=false, got %d", len(sent))
 	}
 }
+
+func TestPerLineTelegramAlertTargetsAndMasterSwitch(t *testing.T) {
+	cfgMgr, err := config.LoadOrInit(filepath.Join(t.TempDir(), "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Language = "en"
+		c.Notifications.Telegram = config.TelegramConfig{
+			Enabled:                true,
+			BotToken:               "g-tok",
+			ChatID:                 "g-chat",
+			DisconnectAlert:        true,
+			AlertRepeatIntervalSec: 1800,
+		}
+	})
+	upsert := func(id, imsi, alertMode, tok, chat string) config.LineConfig {
+		l, err := cfgMgr.UpsertLine(config.LineConfig{
+			ID:          id,
+			Name:        "Line " + id,
+			Enabled:     true,
+			ICCID:       "894410000000000000" + id,
+			IMSI:        imsi,
+			SIPAccounts: []config.SIPAccount{{Username: "sim" + id, Password: "pw" + id}},
+			Notifications: config.LineNotificationsConfig{
+				Telegram: config.LineTelegramConfig{
+					AlertMode: alertMode,
+					BotToken:  tok,
+					ChatID:    chat,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+
+	lineGlobal := upsert("1", "234101000000001", "global", "unused", "unused")
+	lineCustom := upsert("2", "234101000000002", "custom", "tok-2", "chat-2")
+	lineBoth := upsert("3", "234101000000003", "both", "", "chat-3")
+	lineBothEmpty := upsert("4", "234101000000004", "both", "", "")
+	lineCustomEmpty := upsert("5", "234101000000005", "custom", "", "")
+	lineOff := upsert("6", "234101000000006", "off", "tok-6", "chat-6")
+
+	now := time.Date(2026, 12, 31, 8, 0, 0, 0, time.UTC)
+	var sent []string
+	d := NewDispatcher(cfgMgr, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	d.nowFn = func() time.Time { return now }
+	d.sendTelegramFn = func(tg config.TelegramConfig, _ string) {
+		sent = append(sent, tg.BotToken+":"+tg.ChatID)
+	}
+	take := func() string {
+		out := strings.Join(sent, ",")
+		sent = nil
+		return out
+	}
+
+	// ObserveLineStatus routing
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: lineGlobal.ID, Phase: supervisor.PhaseNoCard, ReasonCode: "no_card"})
+	if got := take(); got != "g-tok:g-chat" {
+		t.Fatalf("lineGlobal targets = %q, want g-tok:g-chat", got)
+	}
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: lineCustom.ID, Phase: supervisor.PhaseNoCard, ReasonCode: "no_card"})
+	if got := take(); got != "tok-2:chat-2" {
+		t.Fatalf("lineCustom targets = %q, want tok-2:chat-2", got)
+	}
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: lineBoth.ID, Phase: supervisor.PhaseNoCard, ReasonCode: "no_card"})
+	if got := take(); got != "g-tok:g-chat,g-tok:chat-3" {
+		t.Fatalf("lineBoth targets = %q, want g-tok:g-chat,g-tok:chat-3", got)
+	}
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: lineBothEmpty.ID, Phase: supervisor.PhaseNoCard, ReasonCode: "no_card"})
+	if got := take(); got != "g-tok:g-chat" {
+		t.Fatalf("lineBothEmpty targets = %q, want g-tok:g-chat", got)
+	}
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: lineCustomEmpty.ID, Phase: supervisor.PhaseNoCard, ReasonCode: "no_card"})
+	if got := take(); got != "" {
+		t.Fatalf("lineCustomEmpty targets = %q, want empty", got)
+	}
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: lineOff.ID, Phase: supervisor.PhaseNoCard, ReasonCode: "no_card"})
+	if got := take(); got != "" {
+		t.Fatalf("lineOff targets = %q, want empty", got)
+	}
+
+	// CheckPendingAlerts routes repeat reminders per line.
+	now = now.Add(1800 * time.Second)
+	d.CheckPendingAlerts()
+	gotRepeat := sent
+	sent = nil
+	joinedRepeat := strings.Join(gotRepeat, ",")
+	for _, want := range []string{"tok-2:chat-2", "g-tok:chat-3"} {
+		if !strings.Contains(joinedRepeat, want) {
+			t.Fatalf("CheckPendingAlerts missing target %q in %q", want, joinedRepeat)
+		}
+	}
+	if len(gotRepeat) != 5 {
+		t.Fatalf("expected 5 repeat targets (global + custom + both(2) + bothEmpty(1)), got %d: %v", len(gotRepeat), gotRepeat)
+	}
+
+	// NotifyAPISMSFailure routes per line.
+	d.NotifyAPISMSFailure(APISMSFailureAlert{Line: &lineCustom, HTTPStatus: http.StatusBadGateway, Reason: "fail"})
+	if got := take(); got != "tok-2:chat-2" {
+		t.Fatalf("API failure custom targets = %q, want tok-2:chat-2", got)
+	}
+	d.NotifyAPISMSFailure(APISMSFailureAlert{Line: &lineOff, HTTPStatus: http.StatusBadGateway, Reason: "fail"})
+	if got := take(); got != "" {
+		t.Fatalf("API failure off targets = %q, want empty", got)
+	}
+
+	// Empty global BotToken/ChatID must still allow custom line alerts when Enabled && DisconnectAlert.
+	cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Notifications.Telegram.BotToken = ""
+		c.Notifications.Telegram.ChatID = ""
+	})
+	d.NotifyAPISMSFailure(APISMSFailureAlert{Line: &lineCustom, HTTPStatus: http.StatusBadGateway, Reason: "fail"})
+	if got := take(); got != "tok-2:chat-2" {
+		t.Fatalf("custom alert with empty global creds = %q, want tok-2:chat-2", got)
+	}
+
+	// Master switch DisconnectAlert=false suppresses ALL Telegram alerts including custom lines.
+	cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Notifications.Telegram.BotToken = "g-tok"
+		c.Notifications.Telegram.ChatID = "g-chat"
+		c.Notifications.Telegram.DisconnectAlert = false
+	})
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: lineCustom.ID, Phase: supervisor.PhaseRegistered, ReasonCode: "ok"})
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: lineCustom.ID, Phase: supervisor.PhaseNoCard, ReasonCode: "no_card"})
+	d.NotifyAPISMSFailure(APISMSFailureAlert{Line: &lineCustom, HTTPStatus: http.StatusBadGateway, Reason: "fail"})
+	d.NotifyAPISMSFailure(APISMSFailureAlert{Line: &lineBoth, HTTPStatus: http.StatusBadGateway, Reason: "fail"})
+	now = now.Add(1800 * time.Second)
+	d.CheckPendingAlerts()
+	if got := take(); got != "" {
+		t.Fatalf("master switch DisconnectAlert=false leaked alerts to %q", got)
+	}
+}
+
+func TestPerLineTelegramPushTargetsForSMSAndCalls(t *testing.T) {
+	var mu sync.Mutex
+	type hit struct {
+		path string
+		chat string
+	}
+	var hits []hit
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		hits = append(hits, hit{path: r.URL.Path, chat: body["chat_id"].(string)})
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer api.Close()
+
+	cfgMgr, err := config.LoadOrInit(filepath.Join(t.TempDir(), "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Notifications.Telegram = config.TelegramConfig{
+			Enabled:      true,
+			BotToken:     "g-tok",
+			ChatID:       "g-chat",
+			APIURL:       api.URL,
+			IncomingSMS:  true,
+			IncomingCall: true,
+		}
+	})
+	upsert := func(id, imsi, pushMode, tok, chat string) config.LineConfig {
+		l, err := cfgMgr.UpsertLine(config.LineConfig{
+			ID:          id,
+			Name:        "Line " + id,
+			Enabled:     true,
+			ICCID:       "894410000000000001" + id,
+			IMSI:        imsi,
+			SIPAccounts: []config.SIPAccount{{Username: "sim" + id, Password: "pw" + id}},
+			Notifications: config.LineNotificationsConfig{
+				Telegram: config.LineTelegramConfig{
+					PushMode: pushMode,
+					BotToken: tok,
+					ChatID:   chat,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+
+	lineGlobal := upsert("1", "234102000000001", "global", "", "")
+	lineCustom := upsert("2", "234102000000002", "custom", "tok-2", "")
+	lineBoth := upsert("3", "234102000000003", "both", "tok-3", "chat-3")
+	lineBothEmpty := upsert("4", "234102000000004", "both", "", "")
+	lineOff := upsert("5", "234102000000005", "off", "tok-5", "chat-5")
+
+	d := NewDispatcher(cfgMgr, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	waitHits := func(want int) []hit {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			n := len(hits)
+			mu.Unlock()
+			if n >= want {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+		mu.Lock()
+		out := append([]hit(nil), hits...)
+		hits = nil
+		mu.Unlock()
+		return out
+	}
+	containsHit := func(list []hit, tok, chat string) bool {
+		wantPath := "/bot" + tok + "/sendMessage"
+		for _, h := range list {
+			if h.path == wantPath && h.chat == chat {
+				return true
+			}
+		}
+		return false
+	}
+
+	// SMS routing across global, custom (token-only fallback to global chat), both, both(empty), off.
+	d.NotifyIncomingSMS(lineGlobal, "+100", "hi")
+	if got := waitHits(1); len(got) != 1 || !containsHit(got, "g-tok", "g-chat") {
+		t.Fatalf("SMS global hits = %+v", got)
+	}
+	d.NotifyIncomingSMS(lineCustom, "+100", "hi")
+	if got := waitHits(1); len(got) != 1 || !containsHit(got, "tok-2", "g-chat") {
+		t.Fatalf("SMS custom hits = %+v", got)
+	}
+	d.NotifyIncomingSMS(lineBoth, "+100", "hi")
+	if got := waitHits(2); len(got) != 2 || !containsHit(got, "g-tok", "g-chat") || !containsHit(got, "tok-3", "chat-3") {
+		t.Fatalf("SMS both hits = %+v", got)
+	}
+	d.NotifyIncomingSMS(lineBothEmpty, "+100", "hi")
+	if got := waitHits(1); len(got) != 1 || !containsHit(got, "g-tok", "g-chat") {
+		t.Fatalf("SMS bothEmpty hits = %+v", got)
+	}
+	d.NotifyIncomingSMS(lineOff, "+100", "hi")
+	if got := waitHits(0); len(got) != 0 {
+		t.Fatalf("SMS off hits = %+v, want empty", got)
+	}
+
+	// Incoming call routing uses PushMode too; test with empty global credentials and full custom target.
+	cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Notifications.Telegram.BotToken = ""
+		c.Notifications.Telegram.ChatID = ""
+	})
+	d.NotifyIncomingCall(lineBoth, "+200")
+	if got := waitHits(1); len(got) != 1 || !containsHit(got, "tok-3", "chat-3") {
+		t.Fatalf("Call both with empty global hits = %+v", got)
+	}
+	d.NotifyIncomingCall(lineOff, "+200")
+	if got := waitHits(0); len(got) != 0 {
+		t.Fatalf("Call off hits = %+v, want empty", got)
+	}
+}

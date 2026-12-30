@@ -21,6 +21,28 @@ export interface SIMIdentity {
 
 export type ProxyMode = 'inherit' | 'direct' | 'custom';
 
+export type NotifyTargetMode = 'global' | 'custom' | 'both' | 'off';
+
+export interface LineTelegramConfig {
+  push_mode?: NotifyTargetMode;
+  alert_mode?: NotifyTargetMode;
+  bot_token?: string;
+  has_token?: boolean;
+  clear_token?: boolean;
+  chat_id?: string;
+}
+
+export interface LineNotificationsConfig {
+  telegram?: LineTelegramConfig;
+}
+
+export interface GlobalTelegramSummary {
+  enabled: boolean;
+  has_token: boolean;
+  chat_id: string;
+  disconnect_alert: boolean;
+}
+
 export interface SOCKS5Config {
   enabled?: boolean;
   address: string;
@@ -114,6 +136,7 @@ export interface LineConfig {
   epdg_override?: string;
   proxy_mode?: ProxyMode;
   socks5?: SOCKS5Config;
+  notifications?: LineNotificationsConfig;
   apn: string;
   idr_mode: string;
   cp_mode: string;

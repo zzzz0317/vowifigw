@@ -247,3 +247,96 @@ func TestSettingsAPIMasksPreservesAndClearsNotificationSecrets(t *testing.T) {
 		t.Fatalf("negative alert interval status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestLineAPIMasksPreservesAndClearsLineTelegramToken(t *testing.T) {
+	s := newCredentialTestServer(t)
+	const lineToken = "line-tg-secret-2026"
+
+	create := `{
+		"id":"1","name":"TG Line","enabled":false,
+		"iccid":"8944100000000000001","imsi":"234100000000001",
+		"sip_accounts":[{"username":"alice","password":"sip-password-1"}],
+		"notifications":{
+			"telegram":{
+				"push_mode":"both",
+				"alert_mode":"custom",
+				"bot_token":"` + lineToken + `",
+				"chat_id":"100200"
+			}
+		}
+	}`
+	rec := runJSONHandler(t, s.handleUpsertLine, http.MethodPost, create)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create line status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), lineToken) {
+		t.Fatalf("POST /api/lines leaked line telegram token: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"has_token":true`) ||
+		!strings.Contains(rec.Body.String(), `"push_mode":"both"`) ||
+		!strings.Contains(rec.Body.String(), `"alert_mode":"custom"`) {
+		t.Fatalf("POST /api/lines missing expected telegram fields: %s", rec.Body.String())
+	}
+
+	rec = runJSONHandler(t, s.handleListLines, http.MethodGet, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list lines status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), lineToken) {
+		t.Fatalf("GET /api/lines leaked line telegram token: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"has_token":true`) {
+		t.Fatalf("GET /api/lines missing has_token=true: %s", rec.Body.String())
+	}
+
+	// Blank bot_token preserves the saved per-line token.
+	preserve := `{
+		"id":"1","name":"TG Line","enabled":false,
+		"iccid":"8944100000000000001","imsi":"234100000000001",
+		"sip_accounts":[{"username":"alice","password":""}],
+		"notifications":{
+			"telegram":{
+				"push_mode":"custom",
+				"alert_mode":"both",
+				"bot_token":"",
+				"clear_token":false,
+				"chat_id":"100201"
+			}
+		}
+	}`
+	rec = runJSONHandler(t, s.handleUpsertLine, http.MethodPost, preserve)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("preserve line status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	saved, ok := s.cfgMgr.GetLine("1")
+	if !ok || saved.Notifications.Telegram.BotToken != lineToken || !saved.Notifications.Telegram.HasToken {
+		t.Fatalf("blank bot_token did not preserve saved token: %+v", saved.Notifications.Telegram)
+	}
+
+	// clear_token=true removes the saved per-line token and reports has_token=false.
+	clearBody := `{
+		"id":"1","name":"TG Line","enabled":false,
+		"iccid":"8944100000000000001","imsi":"234100000000001",
+		"sip_accounts":[{"username":"alice","password":""}],
+		"notifications":{
+			"telegram":{
+				"push_mode":"global",
+				"alert_mode":"global",
+				"bot_token":"",
+				"clear_token":true,
+				"chat_id":""
+			}
+		}
+	}`
+	rec = runJSONHandler(t, s.handleUpsertLine, http.MethodPost, clearBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear line token status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	saved, ok = s.cfgMgr.GetLine("1")
+	if !ok || saved.Notifications.Telegram.BotToken != "" || saved.Notifications.Telegram.HasToken {
+		t.Fatalf("clear_token did not clear saved token: %+v", saved.Notifications.Telegram)
+	}
+	if !strings.Contains(rec.Body.String(), `"has_token":false`) {
+		t.Fatalf("cleared response did not report has_token=false: %s", rec.Body.String())
+	}
+}

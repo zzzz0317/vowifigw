@@ -15,6 +15,14 @@ func TestSensitiveConfigFieldsAreMaskedInJSON(t *testing.T) {
 			ID:          "1",
 			SIPAccounts: []SIPAccount{{Username: "alice", Password: "sip-secret-2026"}},
 			WebRTC:      WebRTCLineSetup{Enabled: true, Username: "webrtc-1", Password: "webrtc-secret-2026"},
+			Notifications: LineNotificationsConfig{
+				Telegram: LineTelegramConfig{
+					PushMode:  NotifyTargetBoth,
+					AlertMode: NotifyTargetCustom,
+					BotToken:  "line-telegram-token-2026",
+					ChatID:    "54321",
+				},
+			},
 		},
 		Notifications: NotificationsConfig{
 			Webhook: WebhookConfig{Enabled: true, URL: "https://example.com/hook", Secret: "webhook-secret-2026"},
@@ -38,7 +46,7 @@ func TestSensitiveConfigFieldsAreMaskedInJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{"webrtc-secret-2026", "telegram-token-2026", "telegram-proxy-secret-2026"} {
+	for _, secret := range []string{"webrtc-secret-2026", "telegram-token-2026", "line-telegram-token-2026", "telegram-proxy-secret-2026"} {
 		if strings.Contains(string(raw), secret) {
 			t.Fatalf("JSON leaked %q: %s", secret, raw)
 		}
@@ -46,8 +54,11 @@ func TestSensitiveConfigFieldsAreMaskedInJSON(t *testing.T) {
 
 	var decoded struct {
 		Line struct {
-			SIPAccounts []map[string]any `json:"sip_accounts"`
-			WebRTC      map[string]any   `json:"webrtc"`
+			SIPAccounts   []map[string]any `json:"sip_accounts"`
+			WebRTC        map[string]any   `json:"webrtc"`
+			Notifications struct {
+				Telegram map[string]any `json:"telegram"`
+			} `json:"notifications"`
 		} `json:"line"`
 		Notifications struct {
 			Webhook  map[string]any `json:"webhook"`
@@ -68,6 +79,20 @@ func TestSensitiveConfigFieldsAreMaskedInJSON(t *testing.T) {
 	}
 	if decoded.Line.WebRTC["has_password"] != true {
 		t.Fatal("WebRTC response lacks has_password=true")
+	}
+	if _, exists := decoded.Line.Notifications.Telegram["bot_token"]; exists {
+		t.Fatal("line telegram response includes bot_token field")
+	}
+	if _, exists := decoded.Line.Notifications.Telegram["clear_token"]; exists {
+		t.Fatal("line telegram response includes clear_token field")
+	}
+	if decoded.Line.Notifications.Telegram["has_token"] != true {
+		t.Fatal("line telegram response lacks has_token=true")
+	}
+	if decoded.Line.Notifications.Telegram["push_mode"] != NotifyTargetBoth ||
+		decoded.Line.Notifications.Telegram["alert_mode"] != NotifyTargetCustom ||
+		decoded.Line.Notifications.Telegram["chat_id"] != "54321" {
+		t.Fatalf("unexpected line telegram response fields: %#v", decoded.Line.Notifications.Telegram)
 	}
 	if decoded.Notifications.Webhook["secret"] != "webhook-secret-2026" {
 		t.Fatalf("webhook response secret = %#v, want webhook-secret-2026", decoded.Notifications.Webhook["secret"])

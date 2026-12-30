@@ -107,8 +107,11 @@ notifications:
       password: ""
     incoming_sms: true
     incoming_call: true
-    disconnect_alert: true             # Alert on SIM/reader unplug, VoWiFi/IMS disconnect, and recovery
+    disconnect_alert: true             # Master switch for Telegram alerts across all lines (unplug, disconnect/fault, recovery, API SMS failures)
     alert_repeat_interval_sec: 1800    # Repeat reminder interval in seconds while still offline (0 = once only)
+    # Individual lines can override Telegram push/alert destinations via:
+    #   lines[].notifications.telegram: { push_mode, alert_mode, bot_token, chat_id }
+    # where push_mode/alert_mode is one of: "global" (default) | "custom" | "both" | "off".
 
 logging:
   level: "info"                  # debug | info | warn | error

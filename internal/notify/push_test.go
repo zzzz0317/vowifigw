@@ -848,3 +848,165 @@ func TestPerLineTelegramPushTargetsForSMSAndCalls(t *testing.T) {
 		t.Fatalf("Call off hits = %+v, want empty", got)
 	}
 }
+
+func TestPostTelegramHTMLSilentDisableNotification(t *testing.T) {
+	bodyCh := make(chan map[string]any, 2)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		bodyCh <- body
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer api.Close()
+
+	d := &Dispatcher{
+		client: &http.Client{Timeout: 2 * time.Second},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	tg := config.TelegramConfig{Enabled: true, BotToken: "123:tok", ChatID: "999", APIURL: api.URL}
+
+	d.postTelegramHTMLSilent(tg, "<b>brief</b>", true)
+	select {
+	case body := <-bodyCh:
+		if body["disable_notification"] != true {
+			t.Fatalf("expected disable_notification=true, got %#v", body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("silent Telegram request not received")
+	}
+
+	d.postTelegramHTMLSilent(tg, "<b>loud</b>", false)
+	select {
+	case body := <-bodyCh:
+		if _, exists := body["disable_notification"]; exists {
+			t.Fatalf("expected disable_notification omitted when silent=false, got %#v", body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("normal Telegram request not received")
+	}
+}
+
+func TestTelegramAlertNoiseModesSilentGraceAndManualStop(t *testing.T) {
+	type tgEvent struct {
+		text   string
+		silent bool
+	}
+	cfgMgr, err := config.LoadOrInit(filepath.Join(t.TempDir(), "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Language = "zh-CN"
+		c.Notifications.Telegram = config.TelegramConfig{
+			Enabled:                true,
+			BotToken:               "123:tok",
+			ChatID:                 "999",
+			DisconnectAlert:        true,
+			AlertRepeatIntervalSec: 1800,
+			AlertNoiseMode:         config.AlertNoiseModeSuppress,
+			AlertNoiseGraceSec:     60,
+			AlertNoiseSilent:       true,
+		}
+	})
+	if _, err := cfgMgr.UpsertLine(config.LineConfig{
+		ID:          "1",
+		Name:        "giffgaff",
+		Enabled:     true,
+		ICCID:       "8944100000000000001",
+		IMSI:        "234101234567890",
+		SIPAccounts: []config.SIPAccount{{Username: "sim1", Password: "pw1"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	var events []tgEvent
+	d := NewDispatcher(cfgMgr, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	d.nowFn = func() time.Time { return now }
+	d.sendTelegramOptsFn = func(_ config.TelegramConfig, htmlText string, silent bool) {
+		events = append(events, tgEvent{text: htmlText, silent: silent})
+	}
+	take := func() []tgEvent {
+		out := append([]tgEvent(nil), events...)
+		events = nil
+		return out
+	}
+
+	// 1. Suppress mode: recovery within grace emits 0 messages.
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseNoCard, ReasonCode: "no_card", ReasonText: "SIM unplugged"})
+	now = now.Add(30 * time.Second)
+	d.CheckPendingAlerts()
+	if got := take(); len(got) != 0 {
+		t.Fatalf("suppress mode alerted before grace expired: %+v", got)
+	}
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseRegistered, ReasonCode: "ok"})
+	if got := take(); len(got) != 0 {
+		t.Fatalf("suppress mode emitted message on recovery inside grace: %+v", got)
+	}
+
+	// 2. Suppress mode: outage exceeding grace emits normal audible alert with root cause even while retrying, then audible recovery.
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseNoCard, ReasonCode: "no_card", ReasonText: "SIM unplugged"})
+	now = now.Add(30 * time.Second)
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseTunnelSetup, ReasonCode: "tunnel_setup", ReasonText: "Establishing..."})
+	now = now.Add(31 * time.Second)
+	d.CheckPendingAlerts()
+	got := take()
+	if len(got) != 1 || got[0].silent || !strings.Contains(got[0].text, "NO_CARD") || !strings.Contains(got[0].text, "SIM unplugged") {
+		t.Fatalf("expected audible root-cause alert after grace, got %+v", got)
+	}
+	now = now.Add(60 * time.Second)
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseRegistered, ReasonCode: "ok"})
+	got = take()
+	if len(got) != 1 || got[0].silent || !strings.Contains(got[0].text, "已恢复上线") {
+		t.Fatalf("expected audible normal recovery after alert, got %+v", got)
+	}
+
+	// 3. Recovery-only mode with silent=true: recovery within grace emits 1 silent noise_recovery with fault reason.
+	cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Notifications.Telegram.AlertNoiseMode = config.AlertNoiseModeRecoveryOnly
+		c.Notifications.Telegram.AlertNoiseSilent = true
+	})
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseNoCard, ReasonCode: "no_card", ReasonText: "Reader reset"})
+	now = now.Add(20 * time.Second)
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseRegistered, ReasonCode: "ok"})
+	got = take()
+	if len(got) != 1 || !got[0].silent ||
+		!strings.Contains(got[0].text, "短时中断已自动恢复") ||
+		!strings.Contains(got[0].text, "20s") ||
+		!strings.Contains(got[0].text, "NO_CARD") ||
+		!strings.Contains(got[0].text, "Reader reset") {
+		t.Fatalf("expected silent noise_recovery with root cause, got %+v", got)
+	}
+
+	// 4. Recovery-only mode with silent=false sends non-silent noise_recovery.
+	cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Notifications.Telegram.AlertNoiseSilent = false
+	})
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseNoCard, ReasonCode: "no_card", ReasonText: "Reader reset"})
+	now = now.Add(15 * time.Second)
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseRegistered, ReasonCode: "ok"})
+	got = take()
+	if len(got) != 1 || got[0].silent || !strings.Contains(got[0].text, "短时中断已自动恢复") {
+		t.Fatalf("expected non-silent noise_recovery when AlertNoiseSilent=false, got %+v", got)
+	}
+
+	// 5. Manual stop inside noise grace cancels pending alert without sending anything.
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseNoCard, ReasonCode: "no_card"})
+	now = now.Add(10 * time.Second)
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseStopped, ReasonCode: "stopped"})
+	now = now.Add(120 * time.Second)
+	d.CheckPendingAlerts()
+	if got := take(); len(got) != 0 {
+		t.Fatalf("manual stop inside grace leaked alerts: %+v", got)
+	}
+
+	// 6. Startup grace suppresses noise_recovery when fault+recovery happen inside startup grace.
+	d.NotifyStartup(45 * time.Second)
+	_ = take()
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseNoCard, ReasonCode: "no_card"})
+	now = now.Add(10 * time.Second)
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseRegistered, ReasonCode: "ok"})
+	if got := take(); len(got) != 0 {
+		t.Fatalf("startup grace leaked noise_recovery: %+v", got)
+	}
+}

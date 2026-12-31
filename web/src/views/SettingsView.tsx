@@ -167,6 +167,9 @@ const normalizeSettingsPayload = (next: any) => {
   next.notifications.telegram = {
     disconnect_alert: true,
     alert_repeat_interval_sec: 1800,
+    alert_noise_mode: 'off',
+    alert_noise_grace_sec: 60,
+    alert_noise_silent: false,
     ...(next.notifications.telegram || {}),
   };
   if (typeof next.notifications.telegram.disconnect_alert !== 'boolean') {
@@ -178,6 +181,19 @@ const normalizeSettingsPayload = (next: any) => {
     next.notifications.telegram.alert_repeat_interval_sec < 0
   ) {
     next.notifications.telegram.alert_repeat_interval_sec = 1800;
+  }
+  if (!['off', 'suppress', 'recovery_only'].includes(next.notifications.telegram.alert_noise_mode)) {
+    next.notifications.telegram.alert_noise_mode = 'off';
+  }
+  if (
+    typeof next.notifications.telegram.alert_noise_grace_sec !== 'number' ||
+    !Number.isFinite(next.notifications.telegram.alert_noise_grace_sec) ||
+    next.notifications.telegram.alert_noise_grace_sec < 0
+  ) {
+    next.notifications.telegram.alert_noise_grace_sec = 60;
+  }
+  if (typeof next.notifications.telegram.alert_noise_silent !== 'boolean') {
+    next.notifications.telegram.alert_noise_silent = false;
   }
   next.notifications.telegram.proxy = {
     ...DEFAULT_SOCKS5,
@@ -194,6 +210,8 @@ const normalizeSettingsPayload = (next: any) => {
     to: '',
     disconnect_alert: true,
     alert_repeat_interval_sec: 1800,
+    alert_noise_mode: 'off',
+    alert_noise_grace_sec: 60,
     ...(next.notifications.smtp || {}),
   };
   if (
@@ -216,6 +234,16 @@ const normalizeSettingsPayload = (next: any) => {
     next.notifications.smtp.alert_repeat_interval_sec < 0
   ) {
     next.notifications.smtp.alert_repeat_interval_sec = 1800;
+  }
+  if (!['off', 'suppress', 'recovery_only'].includes(next.notifications.smtp.alert_noise_mode)) {
+    next.notifications.smtp.alert_noise_mode = 'off';
+  }
+  if (
+    typeof next.notifications.smtp.alert_noise_grace_sec !== 'number' ||
+    !Number.isFinite(next.notifications.smtp.alert_noise_grace_sec) ||
+    next.notifications.smtp.alert_noise_grace_sec < 0
+  ) {
+    next.notifications.smtp.alert_noise_grace_sec = 60;
   }
   next.notifications.smtp.proxy = {
     ...DEFAULT_SOCKS5,
@@ -244,6 +272,8 @@ export const SettingsView: React.FC = () => {
   const [clearTelegramProxyPassword, setClearTelegramProxyPassword] = useState(false);
   const [repeatIntervalInput, setRepeatIntervalInput] = useState('1800');
   const [telegramAlertErr, setTelegramAlertErr] = useState('');
+  const [telegramNoiseGraceInput, setTelegramNoiseGraceInput] = useState('60');
+  const [telegramNoiseErr, setTelegramNoiseErr] = useState('');
   const [smtpPassword, setSmtpPassword] = useState('');
   const [clearSmtpPassword, setClearSmtpPassword] = useState(false);
   const [smtpProxyPassword, setSmtpProxyPassword] = useState('');
@@ -252,6 +282,8 @@ export const SettingsView: React.FC = () => {
   const [smtpRepeatIntervalInput, setSmtpRepeatIntervalInput] = useState('1800');
   const [smtpPortErr, setSmtpPortErr] = useState('');
   const [smtpAlertErr, setSmtpAlertErr] = useState('');
+  const [smtpNoiseGraceInput, setSmtpNoiseGraceInput] = useState('60');
+  const [smtpNoiseErr, setSmtpNoiseErr] = useState('');
   const [testingSMTP, setTestingSMTP] = useState(false);
   const [smtpTestResult, setSmtpTestResult] = useState<SMTPTestResult | null>(null);
   const [savedRSS, setSavedRSS] = useState<{ enabled: boolean; token: string }>({ enabled: false, token: '' });
@@ -268,8 +300,10 @@ export const SettingsView: React.FC = () => {
       const next = normalizeSettingsPayload(d.settings || {});
       setSettings(next);
       setRepeatIntervalInput(String(next.notifications.telegram.alert_repeat_interval_sec));
+      setTelegramNoiseGraceInput(String(next.notifications.telegram.alert_noise_grace_sec));
       setSmtpPortInput(String(next.notifications.smtp.port));
       setSmtpRepeatIntervalInput(String(next.notifications.smtp.alert_repeat_interval_sec));
+      setSmtpNoiseGraceInput(String(next.notifications.smtp.alert_noise_grace_sec));
       setSavedWebhook({
         enabled: !!next.notifications.webhook.enabled,
         url: String(next.notifications.webhook.url || '').trim(),
@@ -518,6 +552,13 @@ export const SettingsView: React.FC = () => {
       return;
     }
     setTelegramAlertErr('');
+    const trimmedTGNoise = telegramNoiseGraceInput.trim();
+    const parsedTGNoiseSec = trimmedTGNoise === '' ? 60 : Number(trimmedTGNoise);
+    if (!Number.isInteger(parsedTGNoiseSec) || parsedTGNoiseSec < 0) {
+      setTelegramNoiseErr(t('settings.alertNoiseGraceError'));
+      return;
+    }
+    setTelegramNoiseErr('');
     const trimmedSMTPPort = smtpPortInput.trim();
     const parsedSMTPPort = trimmedSMTPPort === '' ? 587 : Number(trimmedSMTPPort);
     if (!Number.isInteger(parsedSMTPPort) || parsedSMTPPort < 1 || parsedSMTPPort > 65535) {
@@ -532,6 +573,13 @@ export const SettingsView: React.FC = () => {
       return;
     }
     setSmtpAlertErr('');
+    const trimmedSMTPNoise = smtpNoiseGraceInput.trim();
+    const parsedSMTPNoiseSec = trimmedSMTPNoise === '' ? 60 : Number(trimmedSMTPNoise);
+    if (!Number.isInteger(parsedSMTPNoiseSec) || parsedSMTPNoiseSec < 0) {
+      setSmtpNoiseErr(t('settings.alertNoiseGraceError'));
+      return;
+    }
+    setSmtpNoiseErr('');
     const d = await apiFetch('/api/settings', {
       method: 'PUT',
       body: JSON.stringify({
@@ -573,6 +621,9 @@ export const SettingsView: React.FC = () => {
             clear_token: clearBotToken,
             disconnect_alert: !!settings.notifications.telegram.disconnect_alert,
             alert_repeat_interval_sec: parsedRepeatSec,
+            alert_noise_mode: settings.notifications.telegram.alert_noise_mode || 'off',
+            alert_noise_grace_sec: parsedTGNoiseSec,
+            alert_noise_silent: !!settings.notifications.telegram.alert_noise_silent,
             clear_proxy_password: clearTelegramProxyPassword,
             proxy: { ...tgProxy, password: telegramProxyPassword },
           },
@@ -588,6 +639,8 @@ export const SettingsView: React.FC = () => {
             to: String(smtpCfg.to || '').trim(),
             disconnect_alert: !!smtpCfg.disconnect_alert,
             alert_repeat_interval_sec: parsedSMTPRepeatSec,
+            alert_noise_mode: smtpCfg.alert_noise_mode || 'off',
+            alert_noise_grace_sec: parsedSMTPNoiseSec,
             clear_proxy_password: clearSmtpProxyPassword,
             proxy: { ...smtpProxy, password: smtpProxyPassword },
           },
@@ -1120,6 +1173,99 @@ export const SettingsView: React.FC = () => {
                   <p className="text-[11px] text-rose-400 mt-1">{telegramAlertErr}</p>
                 )}
               </div>
+              <div className="pt-2 border-t border-slate-800/70 space-y-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="text-slate-400 block mb-1" htmlFor="telegram-alert-noise-mode">
+                      {t('settings.alertNoiseMode')}
+                    </label>
+                    <select
+                      id="telegram-alert-noise-mode"
+                      disabled={!settings.notifications.telegram.disconnect_alert}
+                      value={settings.notifications.telegram.alert_noise_mode || 'off'}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          notifications: {
+                            ...settings.notifications,
+                            telegram: {
+                              ...settings.notifications.telegram,
+                              alert_noise_mode: e.target.value,
+                            },
+                          },
+                        })
+                      }
+                      className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-slate-100 disabled:opacity-50"
+                    >
+                      <option value="off">{t('settings.alertNoiseModeOff')}</option>
+                      <option value="suppress">{t('settings.alertNoiseModeSuppress')}</option>
+                      <option value="recovery_only">{t('settings.alertNoiseModeRecoveryOnly')}</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-slate-400 block mb-1" htmlFor="telegram-alert-noise-grace">
+                      {t('settings.alertNoiseGrace')}
+                    </label>
+                    <input
+                      id="telegram-alert-noise-grace"
+                      type="number"
+                      min={0}
+                      step={1}
+                      disabled={
+                        !settings.notifications.telegram.disconnect_alert ||
+                        (settings.notifications.telegram.alert_noise_mode || 'off') === 'off'
+                      }
+                      value={telegramNoiseGraceInput}
+                      onChange={(e) => {
+                        setTelegramNoiseGraceInput(e.target.value);
+                        if (telegramNoiseErr) setTelegramNoiseErr('');
+                      }}
+                      className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100 disabled:opacity-50"
+                    />
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  {t('settings.alertNoiseGraceHelp')}
+                </p>
+                {telegramNoiseErr && (
+                  <p className="text-[11px] text-rose-400">{telegramNoiseErr}</p>
+                )}
+                <div className="space-y-1">
+                  <label
+                    className={`flex items-center gap-2 ${
+                      !settings.notifications.telegram.disconnect_alert ||
+                      settings.notifications.telegram.alert_noise_mode !== 'recovery_only'
+                        ? 'text-slate-500'
+                        : 'text-slate-200'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={
+                        !settings.notifications.telegram.disconnect_alert ||
+                        settings.notifications.telegram.alert_noise_mode !== 'recovery_only'
+                      }
+                      checked={!!settings.notifications.telegram.alert_noise_silent}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          notifications: {
+                            ...settings.notifications,
+                            telegram: {
+                              ...settings.notifications.telegram,
+                              alert_noise_silent: e.target.checked,
+                            },
+                          },
+                        })
+                      }
+                    />
+                    {t('settings.telegramAlertNoiseSilent')}
+                  </label>
+                  <p className="text-[11px] text-slate-500">
+                    {t('settings.telegramAlertNoiseSilentHelp')}
+                  </p>
+                </div>
+              </div>
             </div>
 
             <div className="rounded-lg border border-slate-800/80 bg-slate-900/50 p-3 space-y-2">
@@ -1388,6 +1534,52 @@ export const SettingsView: React.FC = () => {
                 </p>
                 {smtpAlertErr && (
                   <p className="text-[11px] text-rose-400 mt-1">{smtpAlertErr}</p>
+                )}
+              </div>
+              <div className="pt-2 border-t border-slate-800/70 space-y-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="text-slate-400 block mb-1" htmlFor="smtp-alert-noise-mode">
+                      {t('settings.alertNoiseMode')}
+                    </label>
+                    <select
+                      id="smtp-alert-noise-mode"
+                      disabled={!smtpCfg.disconnect_alert}
+                      value={smtpCfg.alert_noise_mode || 'off'}
+                      onChange={(e) => updateSMTP({ alert_noise_mode: e.target.value })}
+                      className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-slate-100 disabled:opacity-50"
+                    >
+                      <option value="off">{t('settings.alertNoiseModeOff')}</option>
+                      <option value="suppress">{t('settings.alertNoiseModeSuppress')}</option>
+                      <option value="recovery_only">{t('settings.alertNoiseModeRecoveryOnly')}</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-slate-400 block mb-1" htmlFor="smtp-alert-noise-grace">
+                      {t('settings.alertNoiseGrace')}
+                    </label>
+                    <input
+                      id="smtp-alert-noise-grace"
+                      type="number"
+                      min={0}
+                      step={1}
+                      disabled={
+                        !smtpCfg.disconnect_alert || (smtpCfg.alert_noise_mode || 'off') === 'off'
+                      }
+                      value={smtpNoiseGraceInput}
+                      onChange={(e) => {
+                        setSmtpNoiseGraceInput(e.target.value);
+                        if (smtpNoiseErr) setSmtpNoiseErr('');
+                      }}
+                      className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 font-mono text-slate-100 disabled:opacity-50"
+                    />
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  {t('settings.alertNoiseGraceHelp')}
+                </p>
+                {smtpNoiseErr && (
+                  <p className="text-[11px] text-rose-400">{smtpNoiseErr}</p>
                 )}
               </div>
             </div>

@@ -48,6 +48,42 @@ const DefaultTelegramAPIURL = "https://api.telegram.org"
 // while a line remains offline or faulted.
 const DefaultTelegramAlertRepeatSec = 1800
 
+// DefaultAlertNoiseGraceSec is the default debounce window (in seconds) used
+// when alert noise reduction is enabled.
+const DefaultAlertNoiseGraceSec = 60
+
+// Supported alert noise-reduction modes for Telegram and SMTP disconnect alerts.
+const (
+	AlertNoiseModeOff          = "off"
+	AlertNoiseModeSuppress     = "suppress"
+	AlertNoiseModeRecoveryOnly = "recovery_only"
+)
+
+// NormalizeAlertNoiseMode canonicalizes an alert noise-reduction mode.
+// Empty or unrecognized values fall back to AlertNoiseModeOff.
+func NormalizeAlertNoiseMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case AlertNoiseModeSuppress:
+		return AlertNoiseModeSuppress
+	case AlertNoiseModeRecoveryOnly:
+		return AlertNoiseModeRecoveryOnly
+	case AlertNoiseModeOff, "":
+		return AlertNoiseModeOff
+	default:
+		return AlertNoiseModeOff
+	}
+}
+
+// IsSupportedAlertNoiseMode reports whether raw names a supported alert noise-reduction mode.
+func IsSupportedAlertNoiseMode(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", AlertNoiseModeOff, AlertNoiseModeSuppress, AlertNoiseModeRecoveryOnly:
+		return true
+	default:
+		return false
+	}
+}
+
 // DefaultLanguage is the default console/API language when none is configured.
 const DefaultLanguage = "en"
 
@@ -211,6 +247,9 @@ type TelegramConfig struct {
 	IncomingCall           bool         `yaml:"incoming_call" json:"incoming_call"`
 	DisconnectAlert        bool         `yaml:"disconnect_alert" json:"disconnect_alert"`
 	AlertRepeatIntervalSec int          `yaml:"alert_repeat_interval_sec" json:"alert_repeat_interval_sec"`
+	AlertNoiseMode         string       `yaml:"alert_noise_mode" json:"alert_noise_mode"`
+	AlertNoiseGraceSec     int          `yaml:"alert_noise_grace_sec" json:"alert_noise_grace_sec"`
+	AlertNoiseSilent       bool         `yaml:"alert_noise_silent" json:"alert_noise_silent"`
 }
 
 // MarshalJSON serializes webhook settings including secret for authenticated
@@ -247,6 +286,9 @@ func (t TelegramConfig) MarshalJSON() ([]byte, error) {
 		IncomingCall           bool         `json:"incoming_call"`
 		DisconnectAlert        bool         `json:"disconnect_alert"`
 		AlertRepeatIntervalSec int          `json:"alert_repeat_interval_sec"`
+		AlertNoiseMode         string       `json:"alert_noise_mode"`
+		AlertNoiseGraceSec     int          `json:"alert_noise_grace_sec"`
+		AlertNoiseSilent       bool         `json:"alert_noise_silent"`
 	}{
 		Enabled:                t.Enabled,
 		HasToken:               t.HasToken || t.BotToken != "",
@@ -257,6 +299,9 @@ func (t TelegramConfig) MarshalJSON() ([]byte, error) {
 		IncomingCall:           t.IncomingCall,
 		DisconnectAlert:        t.DisconnectAlert,
 		AlertRepeatIntervalSec: t.AlertRepeatIntervalSec,
+		AlertNoiseMode:         NormalizeAlertNoiseMode(t.AlertNoiseMode),
+		AlertNoiseGraceSec:     t.AlertNoiseGraceSec,
+		AlertNoiseSilent:       t.AlertNoiseSilent,
 	})
 }
 
@@ -276,6 +321,8 @@ type SMTPConfig struct {
 	IncomingCall           bool         `yaml:"incoming_call" json:"incoming_call"`
 	DisconnectAlert        bool         `yaml:"disconnect_alert" json:"disconnect_alert"`
 	AlertRepeatIntervalSec int          `yaml:"alert_repeat_interval_sec" json:"alert_repeat_interval_sec"`
+	AlertNoiseMode         string       `yaml:"alert_noise_mode" json:"alert_noise_mode"`
+	AlertNoiseGraceSec     int          `yaml:"alert_noise_grace_sec" json:"alert_noise_grace_sec"`
 }
 
 // MarshalJSON keeps the SMTP password and proxy password write-only in API responses.
@@ -300,6 +347,8 @@ func (s SMTPConfig) MarshalJSON() ([]byte, error) {
 		IncomingCall           bool         `json:"incoming_call"`
 		DisconnectAlert        bool         `json:"disconnect_alert"`
 		AlertRepeatIntervalSec int          `json:"alert_repeat_interval_sec"`
+		AlertNoiseMode         string       `json:"alert_noise_mode"`
+		AlertNoiseGraceSec     int          `json:"alert_noise_grace_sec"`
 	}{
 		Enabled:                s.Enabled,
 		Host:                   s.Host,
@@ -314,6 +363,8 @@ func (s SMTPConfig) MarshalJSON() ([]byte, error) {
 		IncomingCall:           s.IncomingCall,
 		DisconnectAlert:        s.DisconnectAlert,
 		AlertRepeatIntervalSec: s.AlertRepeatIntervalSec,
+		AlertNoiseMode:         NormalizeAlertNoiseMode(s.AlertNoiseMode),
+		AlertNoiseGraceSec:     s.AlertNoiseGraceSec,
 	})
 }
 
@@ -526,6 +577,9 @@ func Default() Config {
 				IncomingCall:           true,
 				DisconnectAlert:        true,
 				AlertRepeatIntervalSec: DefaultTelegramAlertRepeatSec,
+				AlertNoiseMode:         AlertNoiseModeOff,
+				AlertNoiseGraceSec:     DefaultAlertNoiseGraceSec,
+				AlertNoiseSilent:       false,
 			},
 			SMTP: SMTPConfig{
 				Port:                   DefaultSMTPPort,
@@ -535,6 +589,8 @@ func Default() Config {
 				IncomingCall:           true,
 				DisconnectAlert:        true,
 				AlertRepeatIntervalSec: DefaultTelegramAlertRepeatSec,
+				AlertNoiseMode:         AlertNoiseModeOff,
+				AlertNoiseGraceSec:     DefaultAlertNoiseGraceSec,
 			},
 		},
 		Logging: LoggingConfig{
@@ -779,6 +835,10 @@ func normalizeTelegramConfig(t *TelegramConfig) {
 	if t.AlertRepeatIntervalSec < 0 {
 		t.AlertRepeatIntervalSec = DefaultTelegramAlertRepeatSec
 	}
+	t.AlertNoiseMode = NormalizeAlertNoiseMode(t.AlertNoiseMode)
+	if t.AlertNoiseGraceSec < 0 {
+		t.AlertNoiseGraceSec = DefaultAlertNoiseGraceSec
+	}
 	NormalizeSOCKS5(&t.Proxy)
 }
 
@@ -964,6 +1024,10 @@ func normalizeSMTPConfig(s *SMTPConfig) {
 	s.To = strings.TrimSpace(s.To)
 	if s.AlertRepeatIntervalSec < 0 {
 		s.AlertRepeatIntervalSec = DefaultTelegramAlertRepeatSec
+	}
+	s.AlertNoiseMode = NormalizeAlertNoiseMode(s.AlertNoiseMode)
+	if s.AlertNoiseGraceSec < 0 {
+		s.AlertNoiseGraceSec = DefaultAlertNoiseGraceSec
 	}
 	NormalizeSOCKS5(&s.Proxy)
 	s.HasPassword = s.Password != ""

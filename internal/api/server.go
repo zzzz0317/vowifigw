@@ -443,6 +443,9 @@ type telegramSettingsPayload struct {
 	IncomingCall           bool                 `json:"incoming_call"`
 	DisconnectAlert        *bool                `json:"disconnect_alert"`
 	AlertRepeatIntervalSec *int                 `json:"alert_repeat_interval_sec"`
+	AlertNoiseMode         *string              `json:"alert_noise_mode"`
+	AlertNoiseGraceSec     *int                 `json:"alert_noise_grace_sec"`
+	AlertNoiseSilent       *bool                `json:"alert_noise_silent"`
 	Proxy                  *socks5UpdatePayload `json:"proxy"`
 	ClearProxyPassword     bool                 `json:"clear_proxy_password"`
 }
@@ -483,6 +486,8 @@ type smtpSettingsPayload struct {
 	IncomingCall           *bool                `json:"incoming_call"`
 	DisconnectAlert        *bool                `json:"disconnect_alert"`
 	AlertRepeatIntervalSec *int                 `json:"alert_repeat_interval_sec"`
+	AlertNoiseMode         *string              `json:"alert_noise_mode"`
+	AlertNoiseGraceSec     *int                 `json:"alert_noise_grace_sec"`
 	Proxy                  *socks5UpdatePayload `json:"proxy"`
 	ClearProxyPassword     bool                 `json:"clear_proxy_password"`
 }
@@ -571,6 +576,20 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			))
 			return
 		}
+		if body.Notifications.Telegram.AlertNoiseMode != nil && !config.IsSupportedAlertNoiseMode(*body.Notifications.Telegram.AlertNoiseMode) {
+			writeErr(w, http.StatusBadRequest, s.tr(
+				"Unsupported Telegram alert noise-reduction mode",
+				"不支持的 Telegram 告警降噪模式",
+			))
+			return
+		}
+		if body.Notifications.Telegram.AlertNoiseGraceSec != nil && *body.Notifications.Telegram.AlertNoiseGraceSec < 0 {
+			writeErr(w, http.StatusBadRequest, s.tr(
+				"Telegram alert_noise_grace_sec must be 0 or greater",
+				"Telegram 降噪宽容时间不能小于 0",
+			))
+			return
+		}
 	}
 	if body.Notifications != nil && body.Notifications.SMTP != nil {
 		p := body.Notifications.SMTP
@@ -618,6 +637,20 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, s.tr(
 				"SMTP alert_repeat_interval_sec must be 0 or greater",
 				"SMTP 持续未恢复告警间隔时间不能小于 0",
+			))
+			return
+		}
+		if p.AlertNoiseMode != nil && !config.IsSupportedAlertNoiseMode(*p.AlertNoiseMode) {
+			writeErr(w, http.StatusBadRequest, s.tr(
+				"Unsupported SMTP alert noise-reduction mode",
+				"不支持的 SMTP 告警降噪模式",
+			))
+			return
+		}
+		if p.AlertNoiseGraceSec != nil && *p.AlertNoiseGraceSec < 0 {
+			writeErr(w, http.StatusBadRequest, s.tr(
+				"SMTP alert_noise_grace_sec must be 0 or greater",
+				"SMTP 降噪宽容时间不能小于 0",
 			))
 			return
 		}
@@ -751,6 +784,15 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 				if p.AlertRepeatIntervalSec != nil {
 					tg.AlertRepeatIntervalSec = *p.AlertRepeatIntervalSec
 				}
+				if p.AlertNoiseMode != nil {
+					tg.AlertNoiseMode = config.NormalizeAlertNoiseMode(*p.AlertNoiseMode)
+				}
+				if p.AlertNoiseGraceSec != nil {
+					tg.AlertNoiseGraceSec = *p.AlertNoiseGraceSec
+				}
+				if p.AlertNoiseSilent != nil {
+					tg.AlertNoiseSilent = *p.AlertNoiseSilent
+				}
 				if p.ClearToken {
 					tg.BotToken = ""
 				} else if p.BotToken != "" {
@@ -820,6 +862,12 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 				}
 				if p.AlertRepeatIntervalSec != nil {
 					sm.AlertRepeatIntervalSec = *p.AlertRepeatIntervalSec
+				}
+				if p.AlertNoiseMode != nil {
+					sm.AlertNoiseMode = config.NormalizeAlertNoiseMode(*p.AlertNoiseMode)
+				}
+				if p.AlertNoiseGraceSec != nil {
+					sm.AlertNoiseGraceSec = *p.AlertNoiseGraceSec
 				}
 				if p.Proxy != nil {
 					proxy := config.SOCKS5Config{

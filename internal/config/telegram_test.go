@@ -250,3 +250,51 @@ func TestLineTelegramPersistencePreserveAndClear(t *testing.T) {
 		t.Fatalf("ClearToken did not clear saved token: %+v", cleared.Notifications.Telegram)
 	}
 }
+
+func TestTelegramAlertNoiseDefaultsNormalizationAndJSON(t *testing.T) {
+	cfgMgr, err := LoadOrInit(filepath.Join(t.TempDir(), "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tg := cfgMgr.Snapshot().Notifications.Telegram
+	if tg.AlertNoiseMode != AlertNoiseModeOff || tg.AlertNoiseGraceSec != DefaultAlertNoiseGraceSec || tg.AlertNoiseSilent {
+		t.Fatalf("unexpected Telegram alert noise defaults: mode=%q grace=%d silent=%v",
+			tg.AlertNoiseMode, tg.AlertNoiseGraceSec, tg.AlertNoiseSilent)
+	}
+
+	legacyPath := filepath.Join(t.TempDir(), "legacy.yaml")
+	legacyYAML := []byte("notifications:\n  telegram:\n    enabled: true\n    bot_token: tok\n    chat_id: \"123\"\n")
+	if err := os.WriteFile(legacyPath, legacyYAML, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyMgr, err := LoadOrInit(legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ltg := legacyMgr.Snapshot().Notifications.Telegram
+	if ltg.AlertNoiseMode != AlertNoiseModeOff || ltg.AlertNoiseGraceSec != DefaultAlertNoiseGraceSec || ltg.AlertNoiseSilent {
+		t.Fatalf("legacy config did not inherit Telegram noise defaults: %+v", ltg)
+	}
+
+	for raw, want := range map[string]string{
+		"":              AlertNoiseModeOff,
+		"off":           AlertNoiseModeOff,
+		"SUPPRESS":      AlertNoiseModeSuppress,
+		"recovery_only": AlertNoiseModeRecoveryOnly,
+		"unknown":       AlertNoiseModeOff,
+	} {
+		if got := NormalizeAlertNoiseMode(raw); got != want {
+			t.Errorf("NormalizeAlertNoiseMode(%q) = %q, want %q", raw, got, want)
+		}
+	}
+	if IsSupportedAlertNoiseMode("bogus") {
+		t.Fatal("expected IsSupportedAlertNoiseMode(bogus) == false")
+	}
+
+	tg.AlertNoiseMode = "bad"
+	tg.AlertNoiseGraceSec = -5
+	normalizeTelegramConfig(&tg)
+	if tg.AlertNoiseMode != AlertNoiseModeOff || tg.AlertNoiseGraceSec != DefaultAlertNoiseGraceSec {
+		t.Fatalf("unexpected normalized Telegram noise config: mode=%q grace=%d", tg.AlertNoiseMode, tg.AlertNoiseGraceSec)
+	}
+}

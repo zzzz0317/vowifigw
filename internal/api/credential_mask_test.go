@@ -493,3 +493,68 @@ func TestSettingsAndLineAPISMTPSecretsValidationAndAntiExfil(t *testing.T) {
 		t.Fatalf("line response missing smtp.to: %s", rec.Body.String())
 	}
 }
+
+func TestSettingsAPIAlertNoiseConfigValidationAndPreservation(t *testing.T) {
+	s := newCredentialTestServer(t)
+
+	update := `{"notifications":{
+		"telegram":{
+			"enabled":true,"chat_id":"123",
+			"alert_noise_mode":"recovery_only","alert_noise_grace_sec":45,"alert_noise_silent":true
+		},
+		"smtp":{
+			"alert_noise_mode":"suppress","alert_noise_grace_sec":90
+		}
+	}}`
+	rec := runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, update)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update noise settings status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	tg := s.cfgMgr.Snapshot().Notifications.Telegram
+	sm := s.cfgMgr.Snapshot().Notifications.SMTP
+	if tg.AlertNoiseMode != config.AlertNoiseModeRecoveryOnly || tg.AlertNoiseGraceSec != 45 || !tg.AlertNoiseSilent {
+		t.Fatalf("unexpected Telegram noise settings: %+v", tg)
+	}
+	if sm.AlertNoiseMode != config.AlertNoiseModeSuppress || sm.AlertNoiseGraceSec != 90 {
+		t.Fatalf("unexpected SMTP noise settings: %+v", sm)
+	}
+	raw := rec.Body.String()
+	for _, want := range []string{
+		`"alert_noise_mode":"recovery_only"`,
+		`"alert_noise_grace_sec":45`,
+		`"alert_noise_silent":true`,
+		`"alert_noise_mode":"suppress"`,
+		`"alert_noise_grace_sec":90`,
+	} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("settings response missing %s: %s", want, raw)
+		}
+	}
+
+	// Omitted fields must preserve saved noise settings.
+	omit := `{"notifications":{"telegram":{"enabled":true,"chat_id":"123"},"smtp":{"to":"x@example.com"}}}`
+	rec = runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, omit)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("omit noise settings status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	tg = s.cfgMgr.Snapshot().Notifications.Telegram
+	sm = s.cfgMgr.Snapshot().Notifications.SMTP
+	if tg.AlertNoiseMode != config.AlertNoiseModeRecoveryOnly || tg.AlertNoiseGraceSec != 45 || !tg.AlertNoiseSilent {
+		t.Fatalf("omitted Telegram noise settings not preserved: %+v", tg)
+	}
+	if sm.AlertNoiseMode != config.AlertNoiseModeSuppress || sm.AlertNoiseGraceSec != 90 {
+		t.Fatalf("omitted SMTP noise settings not preserved: %+v", sm)
+	}
+
+	for _, bad := range []string{
+		`{"notifications":{"telegram":{"alert_noise_mode":"bogus"}}}`,
+		`{"notifications":{"telegram":{"alert_noise_grace_sec":-1}}}`,
+		`{"notifications":{"smtp":{"alert_noise_mode":"bogus"}}}`,
+		`{"notifications":{"smtp":{"alert_noise_grace_sec":-5}}}`,
+	} {
+		rec = runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, bad)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("bad noise payload %s status=%d body=%s, want 400", bad, rec.Code, rec.Body.String())
+		}
+	}
+}

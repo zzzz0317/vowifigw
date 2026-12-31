@@ -26,8 +26,9 @@ import (
 )
 
 type channelAlertState struct {
-	alertSent   bool
-	lastAlertAt time.Time
+	alertSent         bool
+	suppressedByNoise bool
+	lastAlertAt       time.Time
 }
 
 type lineAlertState struct {
@@ -56,8 +57,9 @@ type Dispatcher struct {
 	client         *http.Client
 	logger         *slog.Logger
 	nowFn          func() time.Time
-	sendTelegramFn func(tg config.TelegramConfig, htmlText string)
-	sendSMTPFn     func(cfg config.SMTPConfig, subject, body string)
+	sendTelegramFn     func(tg config.TelegramConfig, htmlText string)
+	sendTelegramOptsFn func(tg config.TelegramConfig, htmlText string, silent bool)
+	sendSMTPFn         func(cfg config.SMTPConfig, subject, body string)
 	smtpRootCAs    *x509.CertPool
 
 	alertMu           sync.Mutex
@@ -160,17 +162,67 @@ func (d *Dispatcher) now() time.Time {
 }
 
 func (d *Dispatcher) dispatchHTML(tg config.TelegramConfig, htmlText string) {
+	d.dispatchHTMLWithSilent(tg, htmlText, false)
+}
+
+func (d *Dispatcher) dispatchHTMLWithSilent(tg config.TelegramConfig, htmlText string, silent bool) {
+	if d.sendTelegramOptsFn != nil {
+		d.sendTelegramOptsFn(tg, htmlText, silent)
+		return
+	}
 	if d.sendTelegramFn != nil {
 		d.sendTelegramFn(tg, htmlText)
 		return
 	}
-	go d.postTelegramHTML(tg, htmlText)
+	go d.postTelegramHTMLSilent(tg, htmlText, silent)
 }
 
 func (d *Dispatcher) dispatchHTMLTargets(targets []config.TelegramConfig, htmlText string) {
+	d.dispatchHTMLTargetsWithSilent(targets, htmlText, false)
+}
+
+func (d *Dispatcher) dispatchHTMLTargetsWithSilent(targets []config.TelegramConfig, htmlText string, silent bool) {
 	for _, target := range targets {
-		d.dispatchHTML(target, htmlText)
+		d.dispatchHTMLWithSilent(target, htmlText, silent)
 	}
+}
+
+func alertNoiseGrace(mode string, graceSec int) time.Duration {
+	switch config.NormalizeAlertNoiseMode(mode) {
+	case config.AlertNoiseModeSuppress, config.AlertNoiseModeRecoveryOnly:
+		if graceSec > 0 {
+			return time.Duration(graceSec) * time.Second
+		}
+	}
+	return 0
+}
+
+func alertFaultSummary(ls *lineAlertState) (statusLabel, reason string) {
+	statusLabel = formatAlertStatus(ls.lastFaultPhase, ls.lastFaultReasonCode, ls.lastFaultTunnelDown)
+	if ls.lastFaultPhase == "" && ls.lastFaultReasonCode == "" {
+		statusLabel = formatAlertStatus(ls.currentPhase, ls.currentReasonCode, false)
+	}
+	if ls.lastFaultReason != "" && (ls.currentReasonCode == "" || ls.currentReasonCode == "ok" || ls.currentReasonCode == "tunnel_setup" || ls.currentReasonCode == "registering") {
+		reason = strings.TrimSpace(ls.lastFaultReason)
+		if cur := strings.TrimSpace(ls.currentReasonText); cur != "" && ls.currentReasonCode != "" && ls.currentReasonCode != "ok" {
+			reason += " (" + cur + ")"
+		}
+	} else {
+		reason = strings.TrimSpace(ls.currentReasonText)
+		if reason == "" {
+			reason = strings.TrimSpace(ls.lastFaultReason)
+		}
+	}
+	if reason == "" {
+		reason = ls.currentReasonCode
+	}
+	if reason == "" {
+		reason = ls.lastFaultReasonCode
+	}
+	if reason == "" {
+		reason = statusLabel
+	}
+	return statusLabel, reason
 }
 
 func (d *Dispatcher) dispatchSMTP(cfg config.SMTPConfig, subject, body string) {
@@ -294,6 +346,15 @@ func formatAlertMessage(kind, lang string, ls *lineAlertState, downtime time.Dur
 			fmt.Fprintf(&b, "✅ <b>VoWiFi Line Recovered</b>\n<b>Line:</b> <code>%s</code>\n<b>State:</b> <code>OK</code>\n<b>Downtime:</b> <code>%s</code>",
 				lineLabel, html.EscapeString(downtime.Truncate(time.Second).String()))
 		}
+	case "noise_recovery":
+		statusLabel, reason := alertFaultSummary(ls)
+		if zh {
+			fmt.Fprintf(&b, "ℹ️ <b>VoWiFi 线路短时中断已自动恢复</b>\n<b>线路:</b> <code>%s</code>\n<b>状态:</b> <code>OK</code>\n<b>中断时长:</b> <code>%s</code>\n<b>原状态:</b> <code>%s</code>\n<b>原因:</b> %s",
+				lineLabel, html.EscapeString(downtime.Truncate(time.Second).String()), html.EscapeString(statusLabel), html.EscapeString(reason))
+		} else {
+			fmt.Fprintf(&b, "ℹ️ <b>VoWiFi Line Briefly Disconnected &amp; Recovered</b>\n<b>Line:</b> <code>%s</code>\n<b>State:</b> <code>OK</code>\n<b>Downtime:</b> <code>%s</code>\n<b>Previous State:</b> <code>%s</code>\n<b>Reason:</b> %s",
+				lineLabel, html.EscapeString(downtime.Truncate(time.Second).String()), html.EscapeString(statusLabel), html.EscapeString(reason))
+		}
 	case "repeat":
 		statusLabel := formatAlertStatus(ls.currentPhase, ls.currentReasonCode, ls.lastFaultTunnelDown && ls.currentReasonCode == ls.lastFaultReasonCode)
 		reason := strings.TrimSpace(ls.currentReasonText)
@@ -319,20 +380,7 @@ func formatAlertMessage(kind, lang string, ls *lineAlertState, downtime time.Dur
 				lineLabel, html.EscapeString(statusLabel), html.EscapeString(downtime.Truncate(time.Second).String()), html.EscapeString(reason))
 		}
 	default: // "alert"
-		statusLabel := formatAlertStatus(ls.lastFaultPhase, ls.lastFaultReasonCode, ls.lastFaultTunnelDown)
-		if ls.lastFaultPhase == "" && ls.lastFaultReasonCode == "" {
-			statusLabel = formatAlertStatus(ls.currentPhase, ls.currentReasonCode, false)
-		}
-		reason := strings.TrimSpace(ls.currentReasonText)
-		if reason == "" {
-			reason = strings.TrimSpace(ls.lastFaultReason)
-		}
-		if reason == "" {
-			reason = ls.currentReasonCode
-		}
-		if reason == "" {
-			reason = statusLabel
-		}
+		statusLabel, reason := alertFaultSummary(ls)
 		if zh {
 			fmt.Fprintf(&b, "⚠️ <b>VoWiFi 线路断线/异常告警</b>\n<b>线路:</b> <code>%s</code>\n<b>状态:</b> <code>%s</code>\n<b>原因:</b> %s",
 				lineLabel, html.EscapeString(statusLabel), html.EscapeString(reason))
@@ -378,6 +426,7 @@ func (d *Dispatcher) ObserveLineStatus(st supervisor.LineStatus) {
 	}
 
 	var tgMsg string
+	var tgSilent bool
 	var smtpSubject, smtpBody string
 	d.alertMu.Lock()
 	if d.ctx != nil && d.ctx.Err() != nil {
@@ -402,12 +451,32 @@ func (d *Dispatcher) ObserveLineStatus(st supervisor.LineStatus) {
 	}
 	updateAlertIdentity(ls, name, imsi, msisdn)
 
+	inGrace := d.inStartupGraceLocked(now)
 	if st.Phase == supervisor.PhaseRegistered {
-		tgRecover := ls.incidentActive && ls.telegramAlert.alertSent
-		smtpRecover := ls.incidentActive && ls.smtpAlert.alertSent
+		tgAlertSent := ls.incidentActive && ls.telegramAlert.alertSent
+		tgNoiseSuppressed := ls.incidentActive && !ls.telegramAlert.alertSent && ls.telegramAlert.suppressedByNoise
+		smtpAlertSent := ls.incidentActive && ls.smtpAlert.alertSent
+		smtpNoiseSuppressed := ls.incidentActive && !ls.smtpAlert.alertSent && ls.smtpAlert.suppressedByNoise
 		var downtime time.Duration
-		if tgRecover || smtpRecover {
+		if tgAlertSent || tgNoiseSuppressed || smtpAlertSent || smtpNoiseSuppressed {
 			downtime = max(time.Duration(0), now.Sub(ls.incidentStartedAt))
+		}
+		// Format messages before clearing lastFault* so noise_recovery retains root-cause context.
+		if tgOn {
+			if tgAlertSent {
+				tgMsg = formatAlertMessage("recovery", lang, ls, downtime)
+				tgSilent = false
+			} else if tgNoiseSuppressed && !inGrace && config.NormalizeAlertNoiseMode(tg.AlertNoiseMode) == config.AlertNoiseModeRecoveryOnly {
+				tgMsg = formatAlertMessage("noise_recovery", lang, ls, downtime)
+				tgSilent = tg.AlertNoiseSilent
+			}
+		}
+		if smtpOn {
+			if smtpAlertSent {
+				smtpSubject, smtpBody = formatAlertEmail("recovery", lang, ls, downtime)
+			} else if smtpNoiseSuppressed && !inGrace && config.NormalizeAlertNoiseMode(smtpCfg.AlertNoiseMode) == config.AlertNoiseModeRecoveryOnly {
+				smtpSubject, smtpBody = formatAlertEmail("noise_recovery", lang, ls, downtime)
+			}
 		}
 		ls.online = true
 		ls.incidentActive = false
@@ -421,15 +490,9 @@ func (d *Dispatcher) ObserveLineStatus(st supervisor.LineStatus) {
 		ls.lastFaultReasonCode = ""
 		ls.lastFaultReason = ""
 		ls.lastFaultTunnelDown = false
-		if tgRecover && tgOn {
-			tgMsg = formatAlertMessage("recovery", lang, ls, downtime)
-		}
-		if smtpRecover && smtpOn {
-			smtpSubject, smtpBody = formatAlertEmail("recovery", lang, ls, downtime)
-		}
 		d.alertMu.Unlock()
 		if tgMsg != "" {
-			d.dispatchHTMLTargets(tgTargets, tgMsg)
+			d.dispatchHTMLTargetsWithSilent(tgTargets, tgMsg, tgSilent)
 		}
 		if smtpSubject != "" {
 			d.dispatchSMTPTargets(smtpTargets, smtpSubject, smtpBody)
@@ -468,12 +531,17 @@ func (d *Dispatcher) ObserveLineStatus(st supervisor.LineStatus) {
 		ls.incidentActive = true
 		ls.incidentStartedAt = now
 	}
-	inGrace := d.inStartupGraceLocked(now)
 	if tgOn && !inGrace {
 		if !ls.telegramAlert.alertSent {
-			ls.telegramAlert.alertSent = true
-			ls.telegramAlert.lastAlertAt = now
-			tgMsg = formatAlertMessage("alert", lang, ls, 0)
+			grace := alertNoiseGrace(tg.AlertNoiseMode, tg.AlertNoiseGraceSec)
+			if grace > 0 && now.Sub(ls.incidentStartedAt) < grace {
+				ls.telegramAlert.suppressedByNoise = true
+			} else {
+				ls.telegramAlert.alertSent = true
+				ls.telegramAlert.suppressedByNoise = false
+				ls.telegramAlert.lastAlertAt = now
+				tgMsg = formatAlertMessage("alert", lang, ls, 0)
+			}
 		} else if tg.AlertRepeatIntervalSec > 0 &&
 			now.Sub(ls.telegramAlert.lastAlertAt) >= time.Duration(tg.AlertRepeatIntervalSec)*time.Second {
 			downtime := max(time.Duration(0), now.Sub(ls.incidentStartedAt))
@@ -483,9 +551,15 @@ func (d *Dispatcher) ObserveLineStatus(st supervisor.LineStatus) {
 	}
 	if smtpOn && !inGrace {
 		if !ls.smtpAlert.alertSent {
-			ls.smtpAlert.alertSent = true
-			ls.smtpAlert.lastAlertAt = now
-			smtpSubject, smtpBody = formatAlertEmail("alert", lang, ls, 0)
+			grace := alertNoiseGrace(smtpCfg.AlertNoiseMode, smtpCfg.AlertNoiseGraceSec)
+			if grace > 0 && now.Sub(ls.incidentStartedAt) < grace {
+				ls.smtpAlert.suppressedByNoise = true
+			} else {
+				ls.smtpAlert.alertSent = true
+				ls.smtpAlert.suppressedByNoise = false
+				ls.smtpAlert.lastAlertAt = now
+				smtpSubject, smtpBody = formatAlertEmail("alert", lang, ls, 0)
+			}
 		} else if smtpCfg.AlertRepeatIntervalSec > 0 &&
 			now.Sub(ls.smtpAlert.lastAlertAt) >= time.Duration(smtpCfg.AlertRepeatIntervalSec)*time.Second {
 			downtime := max(time.Duration(0), now.Sub(ls.incidentStartedAt))
@@ -496,7 +570,7 @@ func (d *Dispatcher) ObserveLineStatus(st supervisor.LineStatus) {
 	d.alertMu.Unlock()
 
 	if tgMsg != "" {
-		d.dispatchHTMLTargets(tgTargets, tgMsg)
+		d.dispatchHTMLTargetsWithSilent(tgTargets, tgMsg, false)
 	}
 	if smtpSubject != "" {
 		d.dispatchSMTPTargets(smtpTargets, smtpSubject, smtpBody)
@@ -521,6 +595,7 @@ func (d *Dispatcher) CheckPendingAlerts() {
 	type pendingTGDispatch struct {
 		targets []config.TelegramConfig
 		msg     string
+		silent  bool
 	}
 	type pendingSMTPDispatch struct {
 		targets []config.SMTPConfig
@@ -539,6 +614,8 @@ func (d *Dispatcher) CheckPendingAlerts() {
 	inGrace := d.inStartupGraceLocked(now)
 	tgRepeatInterval := time.Duration(tg.AlertRepeatIntervalSec) * time.Second
 	smtpRepeatInterval := time.Duration(smtpCfg.AlertRepeatIntervalSec) * time.Second
+	tgNoiseGrace := alertNoiseGrace(tg.AlertNoiseMode, tg.AlertNoiseGraceSec)
+	smtpNoiseGrace := alertNoiseGrace(smtpCfg.AlertNoiseMode, smtpCfg.AlertNoiseGraceSec)
 
 	for id, ls := range d.lineAlerts {
 		lineCfg, ok := linesByID[id]
@@ -553,18 +630,25 @@ func (d *Dispatcher) CheckPendingAlerts() {
 			tgTargets := config.ResolveLineTelegramTargets(tg, lineCfg.Notifications.Telegram, lineCfg.Notifications.Telegram.AlertMode)
 			if len(tgTargets) > 0 {
 				if !ls.telegramAlert.alertSent {
-					ls.telegramAlert.alertSent = true
-					ls.telegramAlert.lastAlertAt = now
-					pendingTG = append(pendingTG, pendingTGDispatch{
-						targets: tgTargets,
-						msg:     formatAlertMessage("alert", lang, ls, 0),
-					})
+					if tgNoiseGrace > 0 && now.Sub(ls.incidentStartedAt) < tgNoiseGrace {
+						ls.telegramAlert.suppressedByNoise = true
+					} else {
+						ls.telegramAlert.alertSent = true
+						ls.telegramAlert.suppressedByNoise = false
+						ls.telegramAlert.lastAlertAt = now
+						pendingTG = append(pendingTG, pendingTGDispatch{
+							targets: tgTargets,
+							msg:     formatAlertMessage("alert", lang, ls, 0),
+							silent:  false,
+						})
+					}
 				} else if tg.AlertRepeatIntervalSec > 0 && now.Sub(ls.telegramAlert.lastAlertAt) >= tgRepeatInterval {
 					downtime := max(time.Duration(0), now.Sub(ls.incidentStartedAt))
 					ls.telegramAlert.lastAlertAt = now
 					pendingTG = append(pendingTG, pendingTGDispatch{
 						targets: tgTargets,
 						msg:     formatAlertMessage("repeat", lang, ls, downtime),
+						silent:  false,
 					})
 				}
 			}
@@ -573,14 +657,19 @@ func (d *Dispatcher) CheckPendingAlerts() {
 			smtpTargets := config.ResolveLineSMTPTargets(smtpCfg, lineCfg.Notifications.SMTP, lineCfg.Notifications.SMTP.AlertMode)
 			if len(smtpTargets) > 0 {
 				if !ls.smtpAlert.alertSent {
-					ls.smtpAlert.alertSent = true
-					ls.smtpAlert.lastAlertAt = now
-					subj, body := formatAlertEmail("alert", lang, ls, 0)
-					pendingSMTP = append(pendingSMTP, pendingSMTPDispatch{
-						targets: smtpTargets,
-						subject: subj,
-						body:    body,
-					})
+					if smtpNoiseGrace > 0 && now.Sub(ls.incidentStartedAt) < smtpNoiseGrace {
+						ls.smtpAlert.suppressedByNoise = true
+					} else {
+						ls.smtpAlert.alertSent = true
+						ls.smtpAlert.suppressedByNoise = false
+						ls.smtpAlert.lastAlertAt = now
+						subj, body := formatAlertEmail("alert", lang, ls, 0)
+						pendingSMTP = append(pendingSMTP, pendingSMTPDispatch{
+							targets: smtpTargets,
+							subject: subj,
+							body:    body,
+						})
+					}
 				} else if smtpCfg.AlertRepeatIntervalSec > 0 && now.Sub(ls.smtpAlert.lastAlertAt) >= smtpRepeatInterval {
 					downtime := max(time.Duration(0), now.Sub(ls.incidentStartedAt))
 					ls.smtpAlert.lastAlertAt = now
@@ -597,7 +686,7 @@ func (d *Dispatcher) CheckPendingAlerts() {
 	d.alertMu.Unlock()
 
 	for _, item := range pendingTG {
-		d.dispatchHTMLTargets(item.targets, item.msg)
+		d.dispatchHTMLTargetsWithSilent(item.targets, item.msg, item.silent)
 	}
 	for _, item := range pendingSMTP {
 		d.dispatchSMTPTargets(item.targets, item.subject, item.body)
@@ -606,7 +695,7 @@ func (d *Dispatcher) CheckPendingAlerts() {
 
 // RunAlertMonitor periodically checks pending unrecovered line incidents until ctx is cancelled.
 func (d *Dispatcher) RunAlertMonitor(ctx context.Context) {
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
@@ -865,24 +954,32 @@ func (d *Dispatcher) postWebhook(url, secret string, payload any) {
 }
 
 func (d *Dispatcher) postTelegram(tg config.TelegramConfig, text string) {
-	d.postTelegramMessage(tg, text, "Markdown")
+	d.postTelegramMessage(tg, text, "Markdown", false)
 }
 
 func (d *Dispatcher) postTelegramHTML(tg config.TelegramConfig, htmlText string) {
-	d.postTelegramMessage(tg, htmlText, "HTML")
+	d.postTelegramMessage(tg, htmlText, "HTML", false)
 }
 
-func (d *Dispatcher) postTelegramMessage(tg config.TelegramConfig, text, parseMode string) {
+func (d *Dispatcher) postTelegramHTMLSilent(tg config.TelegramConfig, htmlText string, silent bool) {
+	d.postTelegramMessage(tg, htmlText, "HTML", silent)
+}
+
+func (d *Dispatcher) postTelegramMessage(tg config.TelegramConfig, text, parseMode string, silent bool) {
 	endpoint, err := telegramSendURL(tg.APIURL, tg.BotToken)
 	if err != nil {
 		d.logger.Warn("telegram push failed", slog.String("err", err.Error()))
 		return
 	}
-	raw, _ := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"chat_id":    tg.ChatID,
 		"text":       text,
 		"parse_mode": parseMode,
-	})
+	}
+	if silent {
+		payload["disable_notification"] = true
+	}
+	raw, _ := json.Marshal(payload)
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
 		d.logger.Warn("telegram push failed", slog.String("err", redactTelegramSecret(err.Error(), tg.BotToken)))

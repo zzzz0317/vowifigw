@@ -454,3 +454,101 @@ func TestDispatcherSMTPRoutingMasterSwitchAndChannelIndependence(t *testing.T) {
 		t.Fatalf("unexpected API failure SMTP dispatches: %v", smtpSent)
 	}
 }
+
+func TestSMTPAndTelegramIndependentAlertNoiseReduction(t *testing.T) {
+	cfgMgr, err := config.LoadOrInit(filepath.Join(t.TempDir(), "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Language = "en"
+		c.Notifications.Telegram = config.TelegramConfig{
+			Enabled:                true,
+			BotToken:               "g-tok",
+			ChatID:                 "g-chat",
+			DisconnectAlert:        true,
+			AlertRepeatIntervalSec: 1800,
+			AlertNoiseMode:         config.AlertNoiseModeSuppress,
+			AlertNoiseGraceSec:     30,
+			AlertNoiseSilent:       true,
+		}
+		c.Notifications.SMTP = config.SMTPConfig{
+			Enabled:                true,
+			Host:                   "smtp.example.com",
+			Port:                   587,
+			Encryption:             config.SMTPEncryptionStartTLS,
+			Username:               "bot@example.com",
+			From:                   "bot@example.com",
+			To:                     "global@example.com",
+			DisconnectAlert:        true,
+			AlertRepeatIntervalSec: 1800,
+			AlertNoiseMode:         config.AlertNoiseModeRecoveryOnly,
+			AlertNoiseGraceSec:     90,
+		}
+	})
+	if _, err := cfgMgr.UpsertLine(config.LineConfig{
+		ID:          "1",
+		Name:        "Line 1",
+		Enabled:     true,
+		ICCID:       "8944100000000000031",
+		IMSI:        "234104000000001",
+		SIPAccounts: []config.SIPAccount{{Username: "sim1", Password: "pw1"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 31, 11, 0, 0, 0, time.UTC)
+	type tgEvent struct {
+		text   string
+		silent bool
+	}
+	var tgEvents []tgEvent
+	var smtpEvents []string
+	d := NewDispatcher(cfgMgr, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	d.nowFn = func() time.Time { return now }
+	d.sendTelegramOptsFn = func(_ config.TelegramConfig, htmlText string, silent bool) {
+		tgEvents = append(tgEvents, tgEvent{text: htmlText, silent: silent})
+	}
+	d.sendSMTPFn = func(_ config.SMTPConfig, subject, body string) {
+		smtpEvents = append(smtpEvents, subject+"\n"+body)
+	}
+	reset := func() {
+		tgEvents = nil
+		smtpEvents = nil
+	}
+
+	// Incident 1: recovers at 45s -> Telegram (suppress 30s) emits alert+recovery (both audible);
+	// SMTP (recovery_only 90s) emits 1 brief noise_recovery email.
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseNoCard, ReasonCode: "no_card", ReasonText: "USB reset"})
+	now = now.Add(35 * time.Second)
+	d.CheckPendingAlerts()
+	if len(tgEvents) != 1 || tgEvents[0].silent || len(smtpEvents) != 0 {
+		t.Fatalf("at 35s expected only audible TG alert, got tg=%+v smtp=%+v", tgEvents, smtpEvents)
+	}
+	reset()
+
+	now = now.Add(10 * time.Second) // t=45s
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseRegistered, ReasonCode: "ok"})
+	if len(tgEvents) != 1 || tgEvents[0].silent || !strings.Contains(tgEvents[0].text, "Line Recovered") {
+		t.Fatalf("expected normal audible TG recovery, got %+v", tgEvents)
+	}
+	if len(smtpEvents) != 1 ||
+		!strings.Contains(smtpEvents[0], "Briefly Disconnected & Recovered") ||
+		!strings.Contains(smtpEvents[0], "45s") ||
+		!strings.Contains(smtpEvents[0], "NO_CARD") ||
+		!strings.Contains(smtpEvents[0], "USB reset") {
+		t.Fatalf("expected SMTP noise_recovery with root cause, got %+v", smtpEvents)
+	}
+	reset()
+
+	// Incident 2: recovers at 20s -> Telegram suppress emits 0, SMTP recovery_only emits 1 noise_recovery.
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseNoCard, ReasonCode: "no_card", ReasonText: "Blip"})
+	now = now.Add(20 * time.Second)
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseRegistered, ReasonCode: "ok"})
+	if len(tgEvents) != 0 {
+		t.Fatalf("expected TG suppress to emit 0 messages at 20s, got %+v", tgEvents)
+	}
+	if len(smtpEvents) != 1 || !strings.Contains(smtpEvents[0], "Briefly Disconnected & Recovered") {
+		t.Fatalf("expected SMTP noise_recovery at 20s, got %+v", smtpEvents)
+	}
+}

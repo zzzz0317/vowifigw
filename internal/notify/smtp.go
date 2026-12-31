@@ -105,6 +105,16 @@ func formatAlertEmail(kind, lang string, ls *lineAlertState, downtime time.Durat
 			subject = fmt.Sprintf("[VoWiFiGW] Line Recovered - %s", lineLabel)
 			fmt.Fprintf(&b, "VoWiFi Line Recovered\nLine: %s\nState: OK\nDowntime: %s", lineLabel, dur)
 		}
+	case "noise_recovery":
+		dur := downtime.Truncate(time.Second).String()
+		statusLabel, reason := alertFaultSummary(ls)
+		if zh {
+			subject = fmt.Sprintf("[VoWiFiGW] 线路短时中断已自动恢复 - %s", lineLabel)
+			fmt.Fprintf(&b, "VoWiFi 线路短时中断已自动恢复\n线路: %s\n状态: OK\n中断时长: %s\n原状态: %s\n原因: %s", lineLabel, dur, statusLabel, reason)
+		} else {
+			subject = fmt.Sprintf("[VoWiFiGW] Line Briefly Disconnected & Recovered - %s", lineLabel)
+			fmt.Fprintf(&b, "VoWiFi Line Briefly Disconnected & Recovered\nLine: %s\nState: OK\nDowntime: %s\nPrevious State: %s\nReason: %s", lineLabel, dur, statusLabel, reason)
+		}
 	case "repeat":
 		statusLabel := formatAlertStatus(ls.currentPhase, ls.currentReasonCode, ls.lastFaultTunnelDown && ls.currentReasonCode == ls.lastFaultReasonCode)
 		reason := strings.TrimSpace(ls.currentReasonText)
@@ -131,20 +141,7 @@ func formatAlertEmail(kind, lang string, ls *lineAlertState, downtime time.Durat
 			fmt.Fprintf(&b, "VoWiFi Line Still Unrecovered\nLine: %s\nState: %s\nDuration: %s\nReason: %s", lineLabel, statusLabel, dur, reason)
 		}
 	default: // "alert"
-		statusLabel := formatAlertStatus(ls.lastFaultPhase, ls.lastFaultReasonCode, ls.lastFaultTunnelDown)
-		if ls.lastFaultPhase == "" && ls.lastFaultReasonCode == "" {
-			statusLabel = formatAlertStatus(ls.currentPhase, ls.currentReasonCode, false)
-		}
-		reason := strings.TrimSpace(ls.currentReasonText)
-		if reason == "" {
-			reason = strings.TrimSpace(ls.lastFaultReason)
-		}
-		if reason == "" {
-			reason = ls.currentReasonCode
-		}
-		if reason == "" {
-			reason = statusLabel
-		}
+		statusLabel, reason := alertFaultSummary(ls)
 		if zh {
 			subject = fmt.Sprintf("[VoWiFiGW] 线路断线/异常告警 - %s", lineLabel)
 			fmt.Fprintf(&b, "VoWiFi 线路断线/异常告警\n线路: %s\n状态: %s\n原因: %s", lineLabel, statusLabel, reason)

@@ -210,4 +210,15 @@ func TestResolveLineSMTPTargetsAndPersistence(t *testing.T) {
 	if !ok || l1.Notifications.SMTP != saved.Notifications.SMTP {
 		t.Fatalf("unexpected reloaded line SMTP config: %+v (ok=%v)", l1.Notifications.SMTP, ok)
 	}
+
+	sm := reloaded.Snapshot().Notifications.SMTP
+	if sm.AlertNoiseMode != AlertNoiseModeOff || sm.AlertNoiseGraceSec != DefaultAlertNoiseGraceSec {
+		t.Fatalf("unexpected SMTP alert noise defaults: mode=%q grace=%d", sm.AlertNoiseMode, sm.AlertNoiseGraceSec)
+	}
+	sm.AlertNoiseMode = "invalid"
+	sm.AlertNoiseGraceSec = -10
+	normalizeSMTPConfig(&sm)
+	if sm.AlertNoiseMode != AlertNoiseModeOff || sm.AlertNoiseGraceSec != DefaultAlertNoiseGraceSec {
+		t.Fatalf("unexpected normalized SMTP noise config: mode=%q grace=%d", sm.AlertNoiseMode, sm.AlertNoiseGraceSec)
+	}
 }

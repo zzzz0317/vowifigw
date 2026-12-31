@@ -583,10 +583,10 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			))
 			return
 		}
-		if body.Notifications.Telegram.AlertNoiseGraceSec != nil && *body.Notifications.Telegram.AlertNoiseGraceSec < 0 {
+		if body.Notifications.Telegram.AlertNoiseGraceSec != nil && *body.Notifications.Telegram.AlertNoiseGraceSec < config.MinAlertNoiseGraceSec {
 			writeErr(w, http.StatusBadRequest, s.tr(
-				"Telegram alert_noise_grace_sec must be 0 or greater",
-				"Telegram 降噪宽容时间不能小于 0",
+				"Telegram alert_noise_grace_sec must be at least 1 second",
+				"Telegram 降噪宽容时间不能小于 1 秒",
 			))
 			return
 		}
@@ -647,10 +647,10 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			))
 			return
 		}
-		if p.AlertNoiseGraceSec != nil && *p.AlertNoiseGraceSec < 0 {
+		if p.AlertNoiseGraceSec != nil && *p.AlertNoiseGraceSec < config.MinAlertNoiseGraceSec {
 			writeErr(w, http.StatusBadRequest, s.tr(
-				"SMTP alert_noise_grace_sec must be 0 or greater",
-				"SMTP 降噪宽容时间不能小于 0",
+				"SMTP alert_noise_grace_sec must be at least 1 second",
+				"SMTP 降噪宽容时间不能小于 1 秒",
 			))
 			return
 		}

@@ -110,7 +110,7 @@ notifications:
     disconnect_alert: true             # Master switch for Telegram alerts across all lines (unplug, disconnect/fault, recovery, API SMS failures)
     alert_repeat_interval_sec: 1800    # Repeat reminder interval in seconds while still offline (0 = once only)
     alert_noise_mode: "off"            # "off" | "suppress" | "recovery_only"
-    alert_noise_grace_sec: 60          # Debounce grace period in seconds before alerting (0 = alert immediately)
+    alert_noise_grace_sec: 60          # Debounce grace period in seconds before alerting (minimum 1, default 60)
     alert_noise_silent: false          # Send recovery-only noise-reduced Telegram notices silently (disable_notification)
     # Individual lines can override Telegram push/alert destinations via:
     #   lines[].notifications.telegram: { push_mode, alert_mode, bot_token, chat_id }
@@ -134,7 +134,7 @@ notifications:
     disconnect_alert: true             # Master switch for SMTP alerts across all lines (unplug, disconnect/fault, recovery, API SMS failures)
     alert_repeat_interval_sec: 1800    # Repeat reminder interval in seconds while still offline (0 = once only)
     alert_noise_mode: "off"            # "off" | "suppress" | "recovery_only"
-    alert_noise_grace_sec: 60          # Debounce grace period in seconds before alerting (0 = alert immediately)
+    alert_noise_grace_sec: 60          # Debounce grace period in seconds before alerting (minimum 1, default 60)
     # Individual lines can override SMTP push/alert recipients via:
     #   lines[].notifications.smtp: { push_mode, alert_mode, to }
     # where push_mode/alert_mode is one of: "global" (default) | "custom" | "both" | "off".

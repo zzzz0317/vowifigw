@@ -52,6 +52,20 @@ const DefaultTelegramAlertRepeatSec = 1800
 // when alert noise reduction is enabled.
 const DefaultAlertNoiseGraceSec = 60
 
+// MinAlertNoiseGraceSec is the minimum allowed debounce window (in seconds)
+// when alert noise reduction is enabled.
+const MinAlertNoiseGraceSec = 1
+
+// NormalizeAlertNoiseGraceSec normalizes a configured noise-reduction grace
+// period: values below MinAlertNoiseGraceSec (non-positive) fall back to
+// DefaultAlertNoiseGraceSec (60s).
+func NormalizeAlertNoiseGraceSec(sec int) int {
+	if sec < MinAlertNoiseGraceSec {
+		return DefaultAlertNoiseGraceSec
+	}
+	return sec
+}
+
 // Supported alert noise-reduction modes for Telegram and SMTP disconnect alerts.
 const (
 	AlertNoiseModeOff          = "off"
@@ -300,7 +314,7 @@ func (t TelegramConfig) MarshalJSON() ([]byte, error) {
 		DisconnectAlert:        t.DisconnectAlert,
 		AlertRepeatIntervalSec: t.AlertRepeatIntervalSec,
 		AlertNoiseMode:         NormalizeAlertNoiseMode(t.AlertNoiseMode),
-		AlertNoiseGraceSec:     t.AlertNoiseGraceSec,
+		AlertNoiseGraceSec:     NormalizeAlertNoiseGraceSec(t.AlertNoiseGraceSec),
 		AlertNoiseSilent:       t.AlertNoiseSilent,
 	})
 }
@@ -364,7 +378,7 @@ func (s SMTPConfig) MarshalJSON() ([]byte, error) {
 		DisconnectAlert:        s.DisconnectAlert,
 		AlertRepeatIntervalSec: s.AlertRepeatIntervalSec,
 		AlertNoiseMode:         NormalizeAlertNoiseMode(s.AlertNoiseMode),
-		AlertNoiseGraceSec:     s.AlertNoiseGraceSec,
+		AlertNoiseGraceSec:     NormalizeAlertNoiseGraceSec(s.AlertNoiseGraceSec),
 	})
 }
 
@@ -836,9 +850,7 @@ func normalizeTelegramConfig(t *TelegramConfig) {
 		t.AlertRepeatIntervalSec = DefaultTelegramAlertRepeatSec
 	}
 	t.AlertNoiseMode = NormalizeAlertNoiseMode(t.AlertNoiseMode)
-	if t.AlertNoiseGraceSec < 0 {
-		t.AlertNoiseGraceSec = DefaultAlertNoiseGraceSec
-	}
+	t.AlertNoiseGraceSec = NormalizeAlertNoiseGraceSec(t.AlertNoiseGraceSec)
 	NormalizeSOCKS5(&t.Proxy)
 }
 
@@ -1026,9 +1038,7 @@ func normalizeSMTPConfig(s *SMTPConfig) {
 		s.AlertRepeatIntervalSec = DefaultTelegramAlertRepeatSec
 	}
 	s.AlertNoiseMode = NormalizeAlertNoiseMode(s.AlertNoiseMode)
-	if s.AlertNoiseGraceSec < 0 {
-		s.AlertNoiseGraceSec = DefaultAlertNoiseGraceSec
-	}
+	s.AlertNoiseGraceSec = NormalizeAlertNoiseGraceSec(s.AlertNoiseGraceSec)
 	NormalizeSOCKS5(&s.Proxy)
 	s.HasPassword = s.Password != ""
 }

@@ -297,4 +297,14 @@ func TestTelegramAlertNoiseDefaultsNormalizationAndJSON(t *testing.T) {
 	if tg.AlertNoiseMode != AlertNoiseModeOff || tg.AlertNoiseGraceSec != DefaultAlertNoiseGraceSec {
 		t.Fatalf("unexpected normalized Telegram noise config: mode=%q grace=%d", tg.AlertNoiseMode, tg.AlertNoiseGraceSec)
 	}
+	tg.AlertNoiseGraceSec = 0
+	normalizeTelegramConfig(&tg)
+	if tg.AlertNoiseGraceSec != DefaultAlertNoiseGraceSec {
+		t.Fatalf("zero Telegram noise grace normalized to %d, want %d", tg.AlertNoiseGraceSec, DefaultAlertNoiseGraceSec)
+	}
+	tg.AlertNoiseGraceSec = 1
+	normalizeTelegramConfig(&tg)
+	if tg.AlertNoiseGraceSec != 1 {
+		t.Fatalf("1s Telegram noise grace normalized to %d, want 1", tg.AlertNoiseGraceSec)
+	}
 }

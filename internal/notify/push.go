@@ -190,9 +190,7 @@ func (d *Dispatcher) dispatchHTMLTargetsWithSilent(targets []config.TelegramConf
 func alertNoiseGrace(mode string, graceSec int) time.Duration {
 	switch config.NormalizeAlertNoiseMode(mode) {
 	case config.AlertNoiseModeSuppress, config.AlertNoiseModeRecoveryOnly:
-		if graceSec > 0 {
-			return time.Duration(graceSec) * time.Second
-		}
+		return time.Duration(config.NormalizeAlertNoiseGraceSec(graceSec)) * time.Second
 	}
 	return 0
 }

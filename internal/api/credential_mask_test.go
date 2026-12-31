@@ -549,12 +549,20 @@ func TestSettingsAPIAlertNoiseConfigValidationAndPreservation(t *testing.T) {
 	for _, bad := range []string{
 		`{"notifications":{"telegram":{"alert_noise_mode":"bogus"}}}`,
 		`{"notifications":{"telegram":{"alert_noise_grace_sec":-1}}}`,
+		`{"notifications":{"telegram":{"alert_noise_grace_sec":0}}}`,
 		`{"notifications":{"smtp":{"alert_noise_mode":"bogus"}}}`,
 		`{"notifications":{"smtp":{"alert_noise_grace_sec":-5}}}`,
+		`{"notifications":{"smtp":{"alert_noise_grace_sec":0}}}`,
 	} {
 		rec = runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, bad)
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("bad noise payload %s status=%d body=%s, want 400", bad, rec.Code, rec.Body.String())
 		}
+	}
+
+	minOK := `{"notifications":{"telegram":{"alert_noise_grace_sec":1},"smtp":{"alert_noise_grace_sec":1}}}`
+	rec = runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, minOK)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("minimum 1s noise payload status=%d body=%s, want 200", rec.Code, rec.Body.String())
 	}
 }

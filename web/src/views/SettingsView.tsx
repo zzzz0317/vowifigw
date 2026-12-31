@@ -188,7 +188,7 @@ const normalizeSettingsPayload = (next: any) => {
   if (
     typeof next.notifications.telegram.alert_noise_grace_sec !== 'number' ||
     !Number.isFinite(next.notifications.telegram.alert_noise_grace_sec) ||
-    next.notifications.telegram.alert_noise_grace_sec < 0
+    next.notifications.telegram.alert_noise_grace_sec < 1
   ) {
     next.notifications.telegram.alert_noise_grace_sec = 60;
   }
@@ -241,7 +241,7 @@ const normalizeSettingsPayload = (next: any) => {
   if (
     typeof next.notifications.smtp.alert_noise_grace_sec !== 'number' ||
     !Number.isFinite(next.notifications.smtp.alert_noise_grace_sec) ||
-    next.notifications.smtp.alert_noise_grace_sec < 0
+    next.notifications.smtp.alert_noise_grace_sec < 1
   ) {
     next.notifications.smtp.alert_noise_grace_sec = 60;
   }
@@ -554,7 +554,7 @@ export const SettingsView: React.FC = () => {
     setTelegramAlertErr('');
     const trimmedTGNoise = telegramNoiseGraceInput.trim();
     const parsedTGNoiseSec = trimmedTGNoise === '' ? 60 : Number(trimmedTGNoise);
-    if (!Number.isInteger(parsedTGNoiseSec) || parsedTGNoiseSec < 0) {
+    if (!Number.isInteger(parsedTGNoiseSec) || parsedTGNoiseSec < 1) {
       setTelegramNoiseErr(t('settings.alertNoiseGraceError'));
       return;
     }
@@ -575,7 +575,7 @@ export const SettingsView: React.FC = () => {
     setSmtpAlertErr('');
     const trimmedSMTPNoise = smtpNoiseGraceInput.trim();
     const parsedSMTPNoiseSec = trimmedSMTPNoise === '' ? 60 : Number(trimmedSMTPNoise);
-    if (!Number.isInteger(parsedSMTPNoiseSec) || parsedSMTPNoiseSec < 0) {
+    if (!Number.isInteger(parsedSMTPNoiseSec) || parsedSMTPNoiseSec < 1) {
       setSmtpNoiseErr(t('settings.alertNoiseGraceError'));
       return;
     }
@@ -1209,7 +1209,7 @@ export const SettingsView: React.FC = () => {
                     <input
                       id="telegram-alert-noise-grace"
                       type="number"
-                      min={0}
+                      min={1}
                       step={1}
                       disabled={
                         !settings.notifications.telegram.disconnect_alert ||
@@ -1561,7 +1561,7 @@ export const SettingsView: React.FC = () => {
                     <input
                       id="smtp-alert-noise-grace"
                       type="number"
-                      min={0}
+                      min={1}
                       step={1}
                       disabled={
                         !smtpCfg.disconnect_alert || (smtpCfg.alert_noise_mode || 'off') === 'off'

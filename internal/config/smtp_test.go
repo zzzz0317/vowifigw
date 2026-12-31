@@ -221,4 +221,14 @@ func TestResolveLineSMTPTargetsAndPersistence(t *testing.T) {
 	if sm.AlertNoiseMode != AlertNoiseModeOff || sm.AlertNoiseGraceSec != DefaultAlertNoiseGraceSec {
 		t.Fatalf("unexpected normalized SMTP noise config: mode=%q grace=%d", sm.AlertNoiseMode, sm.AlertNoiseGraceSec)
 	}
+	sm.AlertNoiseGraceSec = 0
+	normalizeSMTPConfig(&sm)
+	if sm.AlertNoiseGraceSec != DefaultAlertNoiseGraceSec {
+		t.Fatalf("zero SMTP noise grace normalized to %d, want %d", sm.AlertNoiseGraceSec, DefaultAlertNoiseGraceSec)
+	}
+	sm.AlertNoiseGraceSec = 1
+	normalizeSMTPConfig(&sm)
+	if sm.AlertNoiseGraceSec != 1 {
+		t.Fatalf("1s SMTP noise grace normalized to %d, want 1", sm.AlertNoiseGraceSec)
+	}
 }

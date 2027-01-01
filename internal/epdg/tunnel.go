@@ -245,7 +245,7 @@ func (t *Tunnel) EstablishAndServe(ctx context.Context) error {
 			return t.serveDataAndLiveness(ctx)
 		}
 		lastErr = err
-		t.cleanupAttempt()
+		t.cleanupAttempt(true)
 		// Only continue walking the CP ladder if EAP succeeded and only the PDN CP/address-family was rejected!
 		if !errors.Is(err, errCPFamilyRejected) {
 			return err
@@ -258,7 +258,42 @@ func (t *Tunnel) EstablishAndServe(ctx context.Context) error {
 	return lastErr
 }
 
-var errCPFamilyRejected = errors.New("ePDG rejected CP address family or omitted P-CSCF")
+var (
+	errCPFamilyRejected = errors.New("ePDG rejected CP address family or omitted P-CSCF")
+	errPeerDeletedIKE   = errors.New("ePDG deleted IKE SA")
+	errIKESessionClosed = errors.New("IKE SA session closed")
+)
+
+func isFatalTunnelErr(err error) bool {
+	return errors.Is(err, errPeerDeletedIKE) ||
+		errors.Is(err, errIKESessionClosed) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
+func (t *Tunnel) isStopped() bool {
+	select {
+	case <-t.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (t *Tunnel) nextMsgID() uint32 {
+	t.mu.Lock()
+	t.msgID++
+	id := t.msgID
+	t.mu.Unlock()
+	return id
+}
+
+func (t *Tunnel) ikeSession() (*ikev2.CryptoSuite, uint64, uint64) {
+	t.mu.RLock()
+	cs, spiI, spiR := t.crypto, t.spiI, t.spiR
+	t.mu.RUnlock()
+	return cs, spiI, spiR
+}
 
 func (t *Tunnel) cpDiscoveryLadder() []string {
 	mode := strings.ToLower(strings.TrimSpace(t.line.CPMode))
@@ -335,21 +370,23 @@ func (t *Tunnel) attachOnceWithCP(ctx context.Context, epdgIP netip.Addr, cpMode
 			return err
 		}
 	}
+	var spiBytes [8]byte
+	_, _ = rand.Read(spiBytes[:])
+	spiI := binary.BigEndian.Uint64(spiBytes[:])
+
 	t.mu.Lock()
 	t.udpConn = conn
 	t.remoteAddr = &net.UDPAddr{IP: net.IP(epdgIP.AsSlice()), Port: int(t.ikePort)}
 	t.useNATT = (t.ikePort == t.nattPort)
+	t.spiI = spiI
+	t.spiR = 0
+	t.crypto = nil
 	t.msgID = 0
 	t.mu.Unlock()
 
 	// Start dedicated socket demuxer (routes ESP packets to VirtualNIC and IKE packets to t.ikeRxCh)
 	rxStop := make(chan struct{})
 	go t.socketReadLoop(conn, rxStop)
-
-	var spiBytes [8]byte
-	_, _ = rand.Read(spiBytes[:])
-	t.spiI = binary.BigEndian.Uint64(spiBytes[:])
-	t.spiR = 0
 
 	// Step 1: IKE_SA_INIT (with DH Group 14 MODP-2048 fallback to Group 2 if INVALID_KE_PAYLOAD)
 	dhGroup := uint16(ikev2.DH_MODP_2048)
@@ -383,11 +420,11 @@ func (t *Tunnel) attachOnceWithCP(ctx context.Context, epdgIP netip.Addr, cpMode
 		ikev2.BuildSAPayload(initProposals),
 		ikev2.BuildKEPayload(dhGroup, dhKP.Pub),
 		{Type: ikev2.PayloadNonce, Body: ni},
-		ikev2.BuildNotifyPayload(0, nil, ikev2.NotifyNATDetectionSourceIP, ikev2.ComputeNATDetectionHash(t.spiI, 0, localAP)),
-		ikev2.BuildNotifyPayload(0, nil, ikev2.NotifyNATDetectionDestinationIP, ikev2.ComputeNATDetectionHash(t.spiI, 0, remoteAP)),
+		ikev2.BuildNotifyPayload(0, nil, ikev2.NotifyNATDetectionSourceIP, ikev2.ComputeNATDetectionHash(spiI, 0, localAP)),
+		ikev2.BuildNotifyPayload(0, nil, ikev2.NotifyNATDetectionDestinationIP, ikev2.ComputeNATDetectionHash(spiI, 0, remoteAP)),
 		ikev2.BuildNotifyPayload(0, nil, ikev2.NotifyIKEv2FragmentationSupp, nil),
 	}
-	initReqBytes := ikev2.BuildCleartextMessage(t.spiI, 0, ikev2.ExchIKESAInit, ikev2.FlagInitiator, 0, initPayloads)
+	initReqBytes := ikev2.BuildCleartextMessage(spiI, 0, ikev2.ExchIKESAInit, ikev2.FlagInitiator, 0, initPayloads)
 
 	initRespRaw, err := t.exchangeIKECleartext(ctx, initReqBytes, 0)
 	if err != nil {
@@ -402,7 +439,7 @@ func (t *Tunnel) attachOnceWithCP(ctx context.Context, epdgIP netip.Addr, cpMode
 		t.failStatus("tunnel_proposal", err.Error())
 		return err
 	}
-	t.spiR = initHdr.SPIr
+	spiR := initHdr.SPIr
 
 	// Check for unauthenticated error notifies (NO_PROPOSAL_CHOSEN / INVALID_KE_PAYLOAD)
 	var chosenSA []ikev2.Proposal
@@ -457,11 +494,17 @@ func (t *Tunnel) attachOnceWithCP(ctx context.Context, epdgIP netip.Addr, cpMode
 		t.failStatus("tunnel_proposal", err.Error())
 		return err
 	}
-	cs.DeriveIKESAKeys(ni, nr, sharedDH, t.spiI, t.spiR)
-	t.crypto = cs
+	cs.DeriveIKESAKeys(ni, nr, sharedDH, spiI, spiR)
 
 	// Float to NAT-T port 4500 for IKE_AUTH per RFC 7296 §2.23 (standard VoWiFi SWu behaviour)
 	t.mu.Lock()
+	if t.isStopped() {
+		t.mu.Unlock()
+		close(rxStop)
+		return errIKESessionClosed
+	}
+	t.spiR = spiR
+	t.crypto = cs
 	t.remoteAddr = &net.UDPAddr{IP: net.IP(epdgIP.AsSlice()), Port: int(t.nattPort)}
 	t.useNATT = true
 	t.mu.Unlock()
@@ -491,8 +534,8 @@ func (t *Tunnel) attachOnceWithCP(ctx context.Context, epdgIP netip.Addr, cpMode
 		ikev2.BuildWildcardTS(ikev2.PayloadTSr, cpMode),
 	}
 
-	t.msgID = 1
-	_, authRespPayloads, err := t.exchangeIKEEncrypted(ctx, ikev2.ExchIKEAuth, t.msgID, auth1Payloads, maxFrag)
+	msgID := t.nextMsgID()
+	_, authRespPayloads, err := t.exchangeIKEEncrypted(ctx, ikev2.ExchIKEAuth, msgID, auth1Payloads, maxFrag)
 	if err != nil {
 		close(rxStop)
 		t.failStatus("tunnel_network", fmt.Sprintf("IKE_AUTH timeout/error: %v", err))
@@ -584,8 +627,8 @@ func (t *Tunnel) attachOnceWithCP(ctx context.Context, epdgIP netip.Addr, cpMode
 			// Step 4: EAP-Success received! Send final IKE_AUTH with AUTH payload derived from MSK
 			authMIC := cs.ComputeAUTH(eapSess.MSK(), initReqBytes, nr, idiPayload.Body, true)
 			nextPayloads = append([]ikev2.RawPayload{ikev2.BuildAUTHPayload(ikev2.AuthMethodSharedKeyMIC, authMIC)}, nextPayloads...)
-			t.msgID++
-			_, finalPayloads, ferr := t.exchangeIKEEncrypted(ctx, ikev2.ExchIKEAuth, t.msgID, nextPayloads, maxFrag)
+			msgID := t.nextMsgID()
+			_, finalPayloads, ferr := t.exchangeIKEEncrypted(ctx, ikev2.ExchIKEAuth, msgID, nextPayloads, maxFrag)
 			if ferr != nil {
 				close(rxStop)
 				t.failStatus("tunnel_network", ferr.Error())
@@ -605,8 +648,8 @@ func (t *Tunnel) attachOnceWithCP(ctx context.Context, epdgIP netip.Addr, cpMode
 		}
 
 		nextPayloads = append([]ikev2.RawPayload{{Type: ikev2.PayloadEAP, Body: eapOut}}, nextPayloads...)
-		t.msgID++
-		_, authRespPayloads, err = t.exchangeIKEEncrypted(ctx, ikev2.ExchIKEAuth, t.msgID, nextPayloads, maxFrag)
+		msgID := t.nextMsgID()
+		_, authRespPayloads, err = t.exchangeIKEEncrypted(ctx, ikev2.ExchIKEAuth, msgID, nextPayloads, maxFrag)
 		if err != nil {
 			close(rxStop)
 			t.failStatus("tunnel_network", err.Error())
@@ -701,7 +744,8 @@ func (t *Tunnel) installFinalSession(in finalSessionInput) error {
 		}
 	}
 
-	if !hasAUTH || len(peerIDR) == 0 || t.crypto == nil {
+	cs, _, spiR := t.ikeSession()
+	if !hasAUTH || len(peerIDR) == 0 || cs == nil || spiR == 0 {
 		t.failStatus("tunnel_sim_auth", "incomplete final IKE_AUTH: missing AUTH, IDr, or IKE keys")
 		return fmt.Errorf("incomplete final IKE_AUTH: missing AUTH, IDr, or IKE keys")
 	}
@@ -709,7 +753,7 @@ func (t *Tunnel) installFinalSession(in finalSessionInput) error {
 		t.failStatus("tunnel_sim_auth", "unsupported or missing EAP ePDG authentication method")
 		return fmt.Errorf("unsupported or missing EAP ePDG authentication method")
 	}
-	expectedAUTH := t.crypto.ComputeAUTH(in.msk, in.initRespRaw, ni, peerIDR, false)
+	expectedAUTH := cs.ComputeAUTH(in.msk, in.initRespRaw, ni, peerIDR, false)
 	if len(authData) != len(expectedAUTH) || subtle.ConstantTimeCompare(authData, expectedAUTH) != 1 {
 		t.failStatus("tunnel_sim_auth", "ePDG AUTH verification failed")
 		return fmt.Errorf("ePDG AUTH verification failed")
@@ -739,7 +783,7 @@ func (t *Tunnel) installFinalSession(in finalSessionInput) error {
 		return err
 	}
 
-	encrI, integI, encrR, integR := t.crypto.DeriveChildSAKeys(ni, nr, nil, encrBytes, integBytes)
+	encrI, integI, encrR, integR := cs.DeriveChildSAKeys(ni, nr, nil, encrBytes, integBytes)
 
 	outSA := &esp.ChildSA{
 		SPI:      childSPIr, // outbound ESP packets carry responder's SPI!
@@ -770,6 +814,11 @@ func (t *Tunnel) installFinalSession(in finalSessionInput) error {
 	}
 
 	t.mu.Lock()
+	if t.isStopped() {
+		t.mu.Unlock()
+		_ = vnic.Close()
+		return errIKESessionClosed
+	}
 	t.vnic = vnic
 	t.cpModeUsed = cpMode
 	t.mu.Unlock()
@@ -1017,6 +1066,9 @@ func (t *Tunnel) serveDataAndLiveness(ctx context.Context) error {
 
 		case ikePkt := <-t.ikeRxCh:
 			if err := t.handleInboundInformational(ikePkt); err != nil {
+				if t.isStopped() && ctx.Err() == nil {
+					return nil
+				}
 				return err
 			}
 
@@ -1039,24 +1091,43 @@ func (t *Tunnel) serveDataAndLiveness(ctx context.Context) error {
 				continue
 			}
 			// Send empty INFORMATIONAL liveness/DPD check (RFC 7296 / 3GPP TS 24.302 §7.2.2A)
-			t.msgID++
+			msgID := t.nextMsgID()
 			t.logger.Debug("sending ePDG DPD liveness probe",
 				slog.Int64("idle_sec", idleSec),
-				slog.Uint64("msg_id", uint64(t.msgID)),
+				slog.Uint64("msg_id", uint64(msgID)),
 			)
 			dpdStart := time.Now()
-			if _, _, err := t.exchangeIKEEncrypted(ctx, ikev2.ExchInformational, t.msgID, nil, 0); err != nil {
-				t.failStatus("tunnel_network", "ePDG DPD liveness probe timed out (dead tunnel)")
-				t.cleanupAttempt()
+			if _, _, err := t.exchangeIKEEncrypted(ctx, ikev2.ExchInformational, msgID, nil, 0); err != nil {
+				if t.isStopped() {
+					return ctx.Err()
+				}
+				if ctx.Err() != nil {
+					t.Close()
+					return ctx.Err()
+				}
+				if !errors.Is(err, errPeerDeletedIKE) {
+					t.failStatus("tunnel_network", "ePDG DPD liveness probe timed out (dead tunnel)")
+				}
+				t.cleanupAttempt(true)
 				return fmt.Errorf("DPD liveness failed: %w", err)
 			}
 			t.logger.Debug("ePDG DPD liveness probe succeeded",
 				slog.Int64("rtt_ms", time.Since(dpdStart).Milliseconds()),
-				slog.Uint64("msg_id", uint64(t.msgID)),
+				slog.Uint64("msg_id", uint64(msgID)),
 			)
 
 		case <-rekeyTicker.C:
 			if err := t.rekeyChildSA(ctx); err != nil {
+				if isFatalTunnelErr(err) {
+					if t.isStopped() {
+						return ctx.Err()
+					}
+					if ctx.Err() != nil {
+						t.Close()
+						return ctx.Err()
+					}
+					return err
+				}
 				t.logger.Warn("proactive ESP Child SA rekey failed — will recover on next cycle or DPD", slog.String("err", err.Error()))
 			}
 		}
@@ -1103,8 +1174,8 @@ func (t *Tunnel) rekeyChildSA(ctx context.Context) error {
 		ikev2.BuildWildcardTS(ikev2.PayloadTSr, cpMode),
 	}
 
-	t.msgID++
-	_, respPl, err := t.exchangeIKEEncrypted(ctx, ikev2.ExchCreateChildSA, t.msgID, payloads, 1200)
+	msgID := t.nextMsgID()
+	_, respPl, err := t.exchangeIKEEncrypted(ctx, ikev2.ExchCreateChildSA, msgID, payloads, 1200)
 	if err != nil {
 		return err
 	}
@@ -1145,7 +1216,11 @@ func (t *Tunnel) rekeyChildSA(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	encrI, integI, encrR, integR := t.crypto.DeriveChildSAKeys(ni, nr, pfsShared, encrBytes, integBytes)
+	cs, _, spiR := t.ikeSession()
+	if cs == nil || spiR == 0 {
+		return errIKESessionClosed
+	}
+	encrI, integI, encrR, integR := cs.DeriveChildSAKeys(ni, nr, pfsShared, encrBytes, integBytes)
 
 	newOut := &esp.ChildSA{SPI: newSPIr, EncrID: encrID, IntegID: integID, EncrKey: encrI, IntegKey: integI}
 	newIn := &esp.ChildSA{SPI: newSPIi, EncrID: encrID, IntegID: integID, EncrKey: encrR, IntegKey: integR}
@@ -1156,9 +1231,19 @@ func (t *Tunnel) rekeyChildSA(ctx context.Context) error {
 	t.childOut.Store(newOut)
 
 	// Send INFORMATIONAL DELETE for old ESP SPI
-	t.msgID++
+	delMsgID := t.nextMsgID()
 	del := ikev2.BuildDeletePayload(ikev2.ProtoESP, [][]byte{oldSPIBytes[:]})
-	_, _, _ = t.exchangeIKEEncrypted(ctx, ikev2.ExchInformational, t.msgID, []ikev2.RawPayload{del}, 0)
+	if _, _, delErr := t.exchangeIKEEncrypted(ctx, ikev2.ExchInformational, delMsgID, []ikev2.RawPayload{del}, 0); delErr != nil {
+		if isFatalTunnelErr(delErr) {
+			return delErr
+		}
+		t.logger.Warn("old ESP Child SA DELETE timed out after rekey — continuing with new SPIs",
+			slog.String("new_spi_in", fmt.Sprintf("0x%08x", newSPIi)),
+			slog.String("new_spi_out", fmt.Sprintf("0x%08x", newSPIr)),
+			slog.String("err", delErr.Error()),
+		)
+		return nil
+	}
 
 	t.logger.Info("proactive ESP Child SA rekey completed seamlessly",
 		slog.String("new_spi_in", fmt.Sprintf("0x%08x", newSPIi)),
@@ -1168,7 +1253,11 @@ func (t *Tunnel) rekeyChildSA(ctx context.Context) error {
 }
 
 func (t *Tunnel) handleInboundInformational(pkt []byte) error {
-	hdr, payloads, err := t.crypto.DecryptMessage(pkt, true)
+	cs, spiI, spiR := t.ikeSession()
+	if cs == nil || spiR == 0 {
+		return errIKESessionClosed
+	}
+	hdr, payloads, err := cs.DecryptMessage(pkt, true)
 	if err != nil {
 		t.logger.Warn("failed to decrypt inbound IKE message from ePDG",
 			slog.Int("len", len(pkt)),
@@ -1194,20 +1283,20 @@ func (t *Tunnel) handleInboundInformational(pkt []byte) error {
 			}
 		}
 		// Acknowledge responder's DPD or DELETE with empty INFORMATIONAL response
-		respPkts, err := t.crypto.BuildEncryptedMessage(t.spiI, t.spiR, ikev2.ExchInformational, ikev2.FlagInitiator|ikev2.FlagResponse, hdr.MessageID, nil, true, 0)
+		respPkts, err := cs.BuildEncryptedMessage(spiI, spiR, ikev2.ExchInformational, ikev2.FlagInitiator|ikev2.FlagResponse, hdr.MessageID, nil, true, 0)
 		if err == nil {
 			t.sendIKEPackets(respPkts)
 		}
 		if peerDeletedIKE {
 			t.failStatus("tunnel_network", "carrier ePDG closed IKE SA (DELETE received)")
-			t.cleanupAttempt()
-			return fmt.Errorf("ePDG deleted IKE SA")
+			t.cleanupAttempt(false)
+			return errPeerDeletedIKE
 		}
 
 	case ikev2.ExchCreateChildSA:
 		// Refuse additional bearers / responder rekeys cleanly with NO_ADDITIONAL_SAS so ePDG stays happy
 		n := ikev2.BuildNotifyPayload(0, nil, ikev2.NotifyNoAdditionalSAs, nil)
-		respPkts, err := t.crypto.BuildEncryptedMessage(t.spiI, t.spiR, ikev2.ExchCreateChildSA, ikev2.FlagInitiator|ikev2.FlagResponse, hdr.MessageID, []ikev2.RawPayload{n}, true, 0)
+		respPkts, err := cs.BuildEncryptedMessage(spiI, spiR, ikev2.ExchCreateChildSA, ikev2.FlagInitiator|ikev2.FlagResponse, hdr.MessageID, []ikev2.RawPayload{n}, true, 0)
 		if err == nil {
 			t.sendIKEPackets(respPkts)
 		}
@@ -1220,14 +1309,7 @@ func (t *Tunnel) handleInboundInformational(pkt []byte) error {
 func (t *Tunnel) Close() error {
 	t.stopOnce.Do(func() {
 		close(t.stopCh)
-		if t.crypto != nil && t.spiR != 0 {
-			t.msgID++
-			del := ikev2.BuildDeletePayload(ikev2.ProtoIKE, nil)
-			if pkts, err := t.crypto.BuildEncryptedMessage(t.spiI, t.spiR, ikev2.ExchInformational, ikev2.FlagInitiator, t.msgID, []ikev2.RawPayload{del}, true, 0); err == nil {
-				t.sendIKEPackets(pkts)
-			}
-		}
-		t.cleanupAttempt()
+		t.cleanupAttempt(true)
 		t.updateStatus(func(s *StatusSnapshot) {
 			s.State = StateDown
 		})
@@ -1235,27 +1317,39 @@ func (t *Tunnel) Close() error {
 	return nil
 }
 
-// cleanupAttempt sends an IKEv2 DELETE if an IKE SA was already negotiated (critical when
+// cleanupAttempt optionally sends an IKEv2 DELETE if an IKE SA was already negotiated (critical when
 // walking the CP auto-discovery ladder so the carrier ePDG immediately releases the old PDN session!)
 // and closes the VirtualNIC & UDP socket.
-func (t *Tunnel) cleanupAttempt() {
-	if t.crypto != nil && t.spiR != 0 {
-		t.msgID++
-		del := ikev2.BuildDeletePayload(ikev2.ProtoIKE, nil)
-		if pkts, err := t.crypto.BuildEncryptedMessage(t.spiI, t.spiR, ikev2.ExchInformational, ikev2.FlagInitiator, t.msgID, []ikev2.RawPayload{del}, true, 0); err == nil {
-			t.sendIKEPackets(pkts)
-		}
-		t.spiR = 0
-		t.crypto = nil
-	}
-	t.childIn.Store(nil)
-	t.childOut.Store(nil)
+func (t *Tunnel) cleanupAttempt(sendDelete bool) {
 	t.mu.Lock()
+	cs := t.crypto
+	spiI := t.spiI
+	spiR := t.spiR
 	vnic := t.vnic
-	t.vnic = nil
 	conn := t.udpConn
+	rem := t.remoteAddr
+	natt := t.useNATT
+	var delMsgID uint32
+	shouldSendDelete := sendDelete && cs != nil && spiR != 0 && conn != nil && rem != nil
+	if shouldSendDelete {
+		t.msgID++
+		delMsgID = t.msgID
+	}
+	t.spiR = 0
+	t.crypto = nil
+	t.vnic = nil
 	t.udpConn = nil
 	t.mu.Unlock()
+
+	if shouldSendDelete {
+		del := ikev2.BuildDeletePayload(ikev2.ProtoIKE, nil)
+		if pkts, err := cs.BuildEncryptedMessage(spiI, spiR, ikev2.ExchInformational, ikev2.FlagInitiator, delMsgID, []ikev2.RawPayload{del}, true, 0); err == nil {
+			writeIKEPackets(conn, rem, natt, pkts)
+		}
+	}
+	t.childIn.Store(nil)
+	t.childInPrev.Store(nil)
+	t.childOut.Store(nil)
 
 	if vnic != nil {
 		_ = vnic.Close()
@@ -1301,7 +1395,11 @@ func (t *Tunnel) exchangeIKECleartext(ctx context.Context, reqPkt []byte, expect
 }
 
 func (t *Tunnel) exchangeIKEEncrypted(ctx context.Context, exch byte, msgID uint32, payloads []ikev2.RawPayload, maxFrag int) (ikev2.Header, []ikev2.RawPayload, error) {
-	txPkts, err := t.crypto.BuildEncryptedMessage(t.spiI, t.spiR, exch, ikev2.FlagInitiator, msgID, payloads, true, maxFrag)
+	cs, spiI, spiR := t.ikeSession()
+	if cs == nil || spiR == 0 {
+		return ikev2.Header{}, nil, errIKESessionClosed
+	}
+	txPkts, err := cs.BuildEncryptedMessage(spiI, spiR, exch, ikev2.FlagInitiator, msgID, payloads, true, maxFrag)
 	if err != nil {
 		return ikev2.Header{}, nil, err
 	}
@@ -1311,6 +1409,9 @@ func (t *Tunnel) exchangeIKEEncrypted(ctx context.Context, exch byte, msgID uint
 	var fc ikev2.FragmentCollector
 
 	for attempt := 0; attempt < maxTries; attempt++ {
+		if t.isStopped() {
+			return ikev2.Header{}, nil, errIKESessionClosed
+		}
 		t.sendIKEPackets(txPkts)
 		timer := time.NewTimer(timeout)
 		for {
@@ -1320,22 +1421,25 @@ func (t *Tunnel) exchangeIKEEncrypted(ctx context.Context, exch byte, msgID uint
 				return ikev2.Header{}, nil, ctx.Err()
 			case <-t.stopCh:
 				timer.Stop()
-				return ikev2.Header{}, nil, fmt.Errorf("tunnel stopped")
+				return ikev2.Header{}, nil, errIKESessionClosed
 			case rx := <-t.ikeRxCh:
 				hdr, herr := ikev2.ParseHeader(rx)
 				if herr != nil {
 					continue
 				}
 				if (hdr.Flags & ikev2.FlagResponse) == 0 {
-					// Concurrent ePDG request (e.g. DPD) while waiting
-					_ = t.handleInboundInformational(rx)
+					// Concurrent ePDG request (e.g. DPD or DELETE) while waiting
+					if ierr := t.handleInboundInformational(rx); ierr != nil {
+						timer.Stop()
+						return ikev2.Header{}, nil, ierr
+					}
 					continue
 				}
 				if hdr.MessageID != msgID {
 					continue
 				}
 				if hdr.NextPayload == ikev2.PayloadSKF {
-					fHdr, fPl, complete, ferr := t.crypto.FeedSKF(&fc, rx, true)
+					fHdr, fPl, complete, ferr := cs.FeedSKF(&fc, rx, true)
 					if ferr != nil {
 						continue
 					}
@@ -1345,7 +1449,7 @@ func (t *Tunnel) exchangeIKEEncrypted(ctx context.Context, exch byte, msgID uint
 					timer.Stop()
 					return fHdr, fPl, nil
 				}
-				dHdr, dPl, derr := t.crypto.DecryptMessage(rx, true)
+				dHdr, dPl, derr := cs.DecryptMessage(rx, true)
 				if derr != nil {
 					continue
 				}
@@ -1367,6 +1471,10 @@ func (t *Tunnel) sendIKEPackets(pkts [][]byte) {
 	rem := t.remoteAddr
 	natt := t.useNATT
 	t.mu.RUnlock()
+	writeIKEPackets(conn, rem, natt, pkts)
+}
+
+func writeIKEPackets(conn net.PacketConn, rem *net.UDPAddr, natt bool, pkts [][]byte) {
 	if conn == nil || rem == nil {
 		return
 	}

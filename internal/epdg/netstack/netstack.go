@@ -2,6 +2,7 @@ package netstack
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -21,6 +22,9 @@ import (
 )
 
 const nicID tcpip.NICID = 1
+
+// ErrClosed is returned when attempting to open sockets on a closed VirtualNIC.
+var ErrClosed = errors.New("netstack: virtual NIC closed")
 
 // VirtualNIC is a purely in-memory, per-SIM isolated TCP/UDP/IPv4/IPv6 network stack powered by gVisor.
 // Zero host /dev/net/tun devices, zero host routing table modifications, zero CAP_NET_ADMIN needed,
@@ -204,8 +208,18 @@ func (v *VirtualNIC) InjectInbound(rawIP []byte) {
 	pkb.DecRef()
 }
 
+func (v *VirtualNIC) isClosed() bool {
+	v.mu.RLock()
+	closed := v.closed
+	v.mu.RUnlock()
+	return closed
+}
+
 // DialTCP opens an inner TCP connection (e.g., SIP-over-TCP to P-CSCF) inside this SIM's isolated tunnel.
 func (v *VirtualNIC) DialTCP(ctx context.Context, localPort uint16, remote netip.AddrPort) (net.Conn, error) {
+	if v.isClosed() {
+		return nil, ErrClosed
+	}
 	fa, pn := toFullAddr(remote)
 	if localPort == 0 {
 		return gonet.DialContextTCP(ctx, v.stack, fa, pn)
@@ -226,18 +240,27 @@ func (v *VirtualNIC) DialTCP(ctx context.Context, localPort uint16, remote netip
 
 // ListenTCP listens on an inner TCP port (e.g., IMS SIP sec-agree server port_s) inside this SIM's tunnel.
 func (v *VirtualNIC) ListenTCP(port uint16, ipv6Mode bool) (net.Listener, error) {
+	if v.isClosed() {
+		return nil, ErrClosed
+	}
 	fa, pn := v.localBindAddr(port, ipv6Mode)
 	return gonet.ListenTCP(v.stack, fa, pn)
 }
 
 // ListenUDP binds an inner UDP socket (e.g., for SIP UDP or RTP/AMR voice media) inside this SIM's tunnel.
 func (v *VirtualNIC) ListenUDP(port uint16, ipv6Mode bool) (*gonet.UDPConn, error) {
+	if v.isClosed() {
+		return nil, ErrClosed
+	}
 	fa, pn := v.localBindAddr(port, ipv6Mode)
 	return gonet.DialUDP(v.stack, &fa, nil, pn)
 }
 
 // DialUDP creates a connected inner UDP socket toward remote inside this SIM's tunnel.
 func (v *VirtualNIC) DialUDP(localPort uint16, remote netip.AddrPort) (*gonet.UDPConn, error) {
+	if v.isClosed() {
+		return nil, ErrClosed
+	}
 	rfa, pn := toFullAddr(remote)
 	var lfa *tcpip.FullAddress
 	if localPort > 0 {

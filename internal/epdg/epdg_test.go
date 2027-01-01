@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -251,6 +252,224 @@ func TestTunnelAcceptsCarrierAlternateIDR(t *testing.T) {
 	// IDr is authenticated by the AUTH payload, so this must be accepted.
 	srv.setIDR("ims.mnc010.mcc234.gprs", false)
 	runSingleCardAttachAndTCPVerify(t, 0, srv.port, kiHex, opcHex)
+}
+
+func TestTunnelPeerIKEDeleteDuringRekeyChildSA(t *testing.T) {
+	const (
+		kiHex  = "00112233445566778899AABBCCDDEEFF"
+		opcHex = "AABBCCDDEEFF00112233445566778899"
+		imsi   = "302220123456789"
+	)
+	ki, _ := hex.DecodeString(kiHex)
+	opc, _ := hex.DecodeString(opcHex)
+	srv, err := startMockCarrierEPDG(t, ki, opc)
+	if err != nil {
+		t.Fatalf("startMockCarrierEPDG: %v", err)
+	}
+	defer srv.Close()
+	srv.deleteIKEOnESPDelete.Store(true)
+
+	auth, err := usim.NewSoftMilenage(imsi, kiHex, opcHex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := config.LineConfig{
+		ID:           "sim-rekey-del",
+		IMSI:         imsi,
+		MCC:          "302",
+		MNC:          "220",
+		IMEI:         config.GenerateRandomDeviceProfile().IMEI,
+		EPDGOverride: "127.0.0.1",
+		APN:          "ims",
+		CPMode:       "v6",
+	}
+	config.NormalizeLine(&line)
+
+	global := config.Default().EPDG
+	global.ESPRekeyInterval = 120 * time.Millisecond
+	global.DPDInterval = 150 * time.Millisecond
+
+	connectedCh := make(chan struct{}, 1)
+	tun := epdg.NewTunnel(epdg.TunnelOptions{
+		Line:     line,
+		Global:   global,
+		Auth:     auth,
+		IKEPort:  srv.port,
+		NATTPort: srv.port,
+		OnState: func(st epdg.StatusSnapshot) {
+			if st.State == epdg.StateConnected {
+				select {
+				case connectedCh <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- tun.EstablishAndServe(ctx)
+	}()
+
+	select {
+	case <-connectedCh:
+	case err := <-errCh:
+		t.Fatalf("tunnel exited before CONNECTED: %v", err)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for CONNECTED")
+	}
+
+	vnic := tun.VirtualNIC()
+	if vnic == nil {
+		t.Fatal("VirtualNIC is nil")
+	}
+
+	select {
+	case err = <-errCh:
+	case <-time.After(2 * time.Second):
+		_ = tun.Close()
+		<-errCh
+		t.Fatal("tunnel did not exit promptly after peer IKE DELETE during rekeyChildSA")
+	}
+	if err == nil || !strings.Contains(err.Error(), "ePDG deleted IKE SA") {
+		t.Fatalf("EstablishAndServe err = %v, want substring %q", err, "ePDG deleted IKE SA")
+	}
+
+	st := tun.Status()
+	if st.State != epdg.StateDown || st.ReasonCode != "tunnel_network" || st.ReasonText != "carrier ePDG closed IKE SA (DELETE received)" {
+		t.Fatalf("unexpected tunnel status after peer IKE DELETE: %+v", st)
+	}
+
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for srv.peerDeleteAcks() < 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if srv.peerDeleteAcks() < 1 {
+		t.Fatalf("expected UE INFORMATIONAL ACK for peer IKE DELETE, got %d", srv.peerDeleteAcks())
+	}
+	time.Sleep(30 * time.Millisecond)
+	if got := srv.deletesReceived(); got != 0 {
+		t.Fatalf("expected 0 unsolicited UE IKE DELETE requests after peer IKE DELETE, got %d", got)
+	}
+
+	dialStart := time.Now()
+	if _, derr := vnic.DialTCP(ctx, 0, netip.MustParseAddrPort("[fd00:1234::1]:5060")); !errors.Is(derr, netstack.ErrClosed) {
+		t.Fatalf("DialTCP on closed VirtualNIC err = %v, want ErrClosed", derr)
+	}
+	if elapsed := time.Since(dialStart); elapsed >= 200*time.Millisecond {
+		t.Fatalf("DialTCP on closed VirtualNIC took %v, want < 200ms", elapsed)
+	}
+}
+
+func TestTunnelConcurrentCloseDuringDPDAndRekey(t *testing.T) {
+	const (
+		kiHex  = "00112233445566778899AABBCCDDEEFF"
+		opcHex = "AABBCCDDEEFF00112233445566778899"
+		imsi   = "302220123456789"
+	)
+	ki, _ := hex.DecodeString(kiHex)
+	opc, _ := hex.DecodeString(opcHex)
+
+	for iter := 0; iter < 5; iter++ {
+		srv, err := startMockCarrierEPDG(t, ki, opc)
+		if err != nil {
+			t.Fatalf("iter %d startMockCarrierEPDG: %v", iter, err)
+		}
+
+		auth, err := usim.NewSoftMilenage(imsi, kiHex, opcHex, "")
+		if err != nil {
+			srv.Close()
+			t.Fatal(err)
+		}
+		line := config.LineConfig{
+			ID:           "sim-concurrent-close",
+			IMSI:         imsi,
+			MCC:          "302",
+			MNC:          "220",
+			IMEI:         config.GenerateRandomDeviceProfile().IMEI,
+			EPDGOverride: "127.0.0.1",
+			APN:          "ims",
+			CPMode:       "v6",
+		}
+		config.NormalizeLine(&line)
+
+		global := config.Default().EPDG
+		global.DPDInterval = 40 * time.Millisecond
+		global.ESPRekeyInterval = 60 * time.Millisecond
+		global.NATKeepaliveInterval = 25 * time.Millisecond
+
+		connectedCh := make(chan struct{}, 1)
+		tun := epdg.NewTunnel(epdg.TunnelOptions{
+			Line:     line,
+			Global:   global,
+			Auth:     auth,
+			IKEPort:  srv.port,
+			NATTPort: srv.port,
+			OnState: func(st epdg.StatusSnapshot) {
+				if st.State == epdg.StateConnected {
+					select {
+					case connectedCh <- struct{}{}:
+					default:
+					}
+				}
+			},
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- tun.EstablishAndServe(ctx)
+		}()
+
+		select {
+		case <-connectedCh:
+		case err := <-errCh:
+			cancel()
+			srv.Close()
+			t.Fatalf("iter %d tunnel exited before CONNECTED: %v", iter, err)
+		case <-ctx.Done():
+			cancel()
+			_ = tun.Close()
+			<-errCh
+			srv.Close()
+			t.Fatalf("iter %d timed out waiting for CONNECTED", iter)
+		}
+
+		time.Sleep(80 * time.Millisecond)
+
+		var wg sync.WaitGroup
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = tun.Close()
+			}()
+		}
+		wg.Wait()
+
+		select {
+		case <-errCh:
+		case <-time.After(2 * time.Second):
+			cancel()
+			srv.Close()
+			t.Fatalf("iter %d EstablishAndServe did not exit promptly after concurrent Close", iter)
+		}
+		cancel()
+
+		deadline := time.Now().Add(200 * time.Millisecond)
+		for srv.deletesReceived() < 1 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(30 * time.Millisecond)
+		gotDeletes := srv.deletesReceived()
+		srv.Close()
+		if gotDeletes != 1 {
+			t.Fatalf("iter %d expected exactly 1 IKE DELETE on Close, got %d", iter, gotDeletes)
+		}
+	}
 }
 
 func startTunnelMockSOCKS5(t *testing.T, wantUser, wantPass, wantHost, replyIPv4 string) (s5Addr, dnsAddr string, pktCount *atomic.Int64, stopFn func()) {
@@ -579,17 +798,20 @@ func runSingleCardAttachAndTCPVerify(t *testing.T, idx int, epdgPort uint16, kiH
 // --- Mock Carrier ePDG + 3GPP AAA + Inner IPv6 P-CSCF Server ---
 
 type mockEPDGServer struct {
-	conn        *net.UDPConn
-	port        uint16
-	ki          []byte
-	opc         []byte
-	mu          sync.Mutex
-	peers       map[string]*epdgPeerSession
-	delCounter  int
-	corruptAuth atomic.Bool
-	idrValue    string
-	badIDRType  bool
-	stopCh      chan struct{}
+	conn                 *net.UDPConn
+	port                 uint16
+	ki                   []byte
+	opc                  []byte
+	mu                   sync.Mutex
+	peers                map[string]*epdgPeerSession
+	delCounter           int
+	espDelCounter        int
+	peerDeleteAckCounter int
+	corruptAuth          atomic.Bool
+	deleteIKEOnESPDelete atomic.Bool
+	idrValue             string
+	badIDRType           bool
+	stopCh               chan struct{}
 }
 
 type epdgPeerSession struct {
@@ -630,6 +852,12 @@ func (s *mockEPDGServer) deletesReceived() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.delCounter
+}
+
+func (s *mockEPDGServer) peerDeleteAcks() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.peerDeleteAckCounter
 }
 
 func (s *mockEPDGServer) setIDR(value string, badType bool) {
@@ -766,14 +994,77 @@ func (s *mockEPDGServer) handleIKE(t *testing.T, raddr *net.UDPAddr, peer *epdgP
 	}
 
 	if hdr.Exchange == ikev2.ExchInformational {
+		if (hdr.Flags & ikev2.FlagResponse) != 0 {
+			s.mu.Lock()
+			s.peerDeleteAckCounter++
+			s.mu.Unlock()
+			return
+		}
+		hasESPDelete := false
 		for _, p := range pl {
-			if p.Type == ikev2.PayloadDelete {
-				s.mu.Lock()
-				s.delCounter++
-				s.mu.Unlock()
+			if p.Type == ikev2.PayloadDelete && len(p.Body) >= 4 {
+				switch p.Body[0] {
+				case ikev2.ProtoIKE:
+					s.mu.Lock()
+					s.delCounter++
+					s.mu.Unlock()
+				case ikev2.ProtoESP:
+					hasESPDelete = true
+					s.mu.Lock()
+					s.espDelCounter++
+					s.mu.Unlock()
+				}
 			}
 		}
+		if hasESPDelete && s.deleteIKEOnESPDelete.Load() {
+			delReq := []ikev2.RawPayload{ikev2.BuildDeletePayload(ikev2.ProtoIKE, nil)}
+			reqPkts, _ := peer.cs.BuildEncryptedMessage(peer.spiI, peer.spiR, ikev2.ExchInformational, 0, 1, delReq, false, 0)
+			s.sendNATTPkts(raddr, reqPkts)
+			return
+		}
 		resp, _ := peer.cs.BuildEncryptedMessage(peer.spiI, peer.spiR, ikev2.ExchInformational, ikev2.FlagResponse, hdr.MessageID, nil, false, 0)
+		s.sendNATTPkts(raddr, resp)
+		return
+	}
+
+	if hdr.Exchange == ikev2.ExchCreateChildSA {
+		var childProps []ikev2.Proposal
+		var kePub []byte
+		for _, p := range pl {
+			switch p.Type {
+			case ikev2.PayloadSA:
+				childProps, _ = ikev2.ParseSAPayload(p.Body)
+			case ikev2.PayloadKE:
+				if len(p.Body) > 4 {
+					kePub = p.Body[4:]
+				}
+			}
+		}
+		if len(childProps) == 0 {
+			return
+		}
+		var newSPIR [4]byte
+		_, _ = rand.Read(newSPIR[:])
+		chosenProp := childProps[0]
+		chosenProp.SPI = newSPIR[:]
+		nr := make([]byte, 32)
+		_, _ = rand.Read(nr)
+
+		respPl := []ikev2.RawPayload{
+			ikev2.BuildSAPayload([]ikev2.Proposal{chosenProp}),
+			{Type: ikev2.PayloadNonce, Body: nr},
+		}
+		if len(kePub) > 0 {
+			dh, derr := ikev2.GenerateDH(ikev2.DH_MODP_2048)
+			if derr == nil {
+				respPl = append(respPl, ikev2.BuildKEPayload(ikev2.DH_MODP_2048, dh.Pub))
+			}
+		}
+		respPl = append(respPl,
+			ikev2.BuildWildcardTS(ikev2.PayloadTSi, "v6"),
+			ikev2.BuildWildcardTS(ikev2.PayloadTSr, "v6"),
+		)
+		resp, _ := peer.cs.BuildEncryptedMessage(peer.spiI, peer.spiR, ikev2.ExchCreateChildSA, ikev2.FlagResponse, hdr.MessageID, respPl, false, 0)
 		s.sendNATTPkts(raddr, resp)
 		return
 	}
